@@ -16,3 +16,4 @@ node_modules/
 data/*
 !data/.gitkeep
 data/bot-cache.json
+data/siri-log

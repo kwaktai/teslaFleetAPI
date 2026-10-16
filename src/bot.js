@@ -3,6 +3,7 @@ import { config } from './config.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fleetFetch } from './tesla.js';
+import { sendCommand } from './commands.js';
 import { DEFAULT_ENDPOINTS, products as ownerProducts, vehicleData as ownerVehicleData, wakeUp as ownerWake } from './ownerApi.js';
 import { ownerAccessToken } from './ownerStore.js';
 
@@ -111,6 +112,9 @@ function flatten(name, state, r) {
     odometer_km: mi2km(vs.odometer),
     shift_state: d.shift_state ?? null,
     speed: d.speed ?? null,
+    front_trunk: vs.ft == null ? null : vs.ft !== 0,
+    rear_trunk: vs.rt == null ? null : vs.rt !== 0,
+    driver_temp: cl.driver_temp_setting ?? null,
   };
 }
 
@@ -220,3 +224,122 @@ botRouter.get('/:alias/summary', async (req, res) => {
     res.status(e.status || 502).json({ error: e.message });
   }
 });
+
+// ---------- 시리 단축어: Xp 자연어 명령 ----------
+// 띄어쓰기를 지우고 키워드로 의도를 찾습니다. 순서가 중요합니다(잠금해제 > 트렁크 > 잠금).
+export function parseIntent(q) {
+  const t = String(q || '').replace(/\s+/g, '').toLowerCase();
+  const temp = t.match(/(\d{2}(?:\.\d)?)도/);
+  if (!t) return { intent: 'unknown' };
+  if (/잠금해제|잠금풀|언락|문(을)?열/.test(t)) return { intent: 'unlock' };
+  if (/(앞|프렁크|프렁|본넷|보닛|프론트)/.test(t) && /열/.test(t)) return { intent: 'frunk' };
+  if (/(뒤|트렁크|뒷)/.test(t) && /닫/.test(t)) return { intent: 'trunk_close' };
+  if (/(뒤|트렁크|뒷)/.test(t) && /열/.test(t)) return { intent: 'trunk_open' };
+  if (/잠가|잠궈|잠그|잠금|잠갈|락걸/.test(t)) return { intent: 'lock' };
+  if (/(에어컨|공조|히터|시원|따뜻|난방|냉방|온도)/.test(t)) {
+    if (/꺼|끄|끌|off|중지|멈/.test(t)) return { intent: 'climate_off' };
+    return { intent: 'climate_on', temp: temp ? Number(temp[1]) : null };
+  }
+  if (/상태|배터리|어때|어떄|충전|얼마|몇/.test(t)) return { intent: 'status' };
+  return { intent: 'unknown' };
+}
+
+const PLAN = {
+  frunk: { command: 'actuate_trunk', payload: { which_trunk: 'front' }, done: '프렁크 열었어요' },
+  trunk_open: { command: 'actuate_trunk', payload: { which_trunk: 'rear' }, done: '트렁크 열었어요' },
+  trunk_close: { command: 'actuate_trunk', payload: { which_trunk: 'rear' }, done: '트렁크 닫았어요' },
+  lock: { command: 'door_lock', done: '문 잠갔어요' },
+  unlock: { command: 'door_unlock', done: '문 열었어요' },
+  climate_on: { command: 'auto_conditioning_start', done: '공조 켰어요' },
+  climate_off: { command: 'auto_conditioning_stop', done: '공조 껐어요' },
+};
+
+// 이미 원하는 상태면 생략할 문장
+function alreadyDone(intent, s) {
+  if (intent === 'frunk' && s.front_trunk === true) return '프렁크는 이미 열려 있어요';
+  if (intent === 'trunk_open' && s.rear_trunk === true) return '트렁크는 이미 열려 있어요';
+  if (intent === 'trunk_close' && s.rear_trunk === false) return '트렁크는 이미 닫혀 있어요';
+  if (intent === 'lock' && s.locked === true) return '이미 잠겨 있어요';
+  if (intent === 'unlock' && s.locked === false) return '이미 열려 있어요';
+  if (intent === 'climate_off' && s.climate_on === false) return '공조는 이미 꺼져 있어요';
+  return null;
+}
+
+const siriHits = [];
+function rateLimited() {
+  const now = Date.now();
+  while (siriHits.length && now - siriHits[0] > 60_000) siriHits.shift();
+  if (siriHits.length >= 6) return true;
+  siriHits.push(now);
+  return false;
+}
+const siriLog = path.join(config.dataDir, 'siri-log');
+function logSiri(entry) {
+  try {
+    fs.appendFileSync(siriLog, JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 });
+  } catch (e) {
+    console.warn(`siri-log 기록 실패: ${e.message}`);
+  }
+}
+
+function ok(r) {
+  return r && r.status === 200 && r.body?.response?.result !== false;
+}
+
+async function xpVin() {
+  const { list } = await getProducts();
+  const v = findVehicle(list, aliases.get('xp'));
+  if (!v?.vin) throw new Error('Xp 를 찾을 수 없어요');
+  return v.vin;
+}
+
+async function handleSay(req, res) {
+  const q = (req.body && (req.body.q ?? (typeof req.body === 'string' ? req.body : ''))) || req.query.q || '';
+  const dry = req.query.dry === '1';
+  const reply = (text, extra = {}) => {
+    logSiri({ q, dry, siri: !!req.siri, reply: text, ...extra });
+    res.type('text/plain; charset=utf-8').send(text);
+  };
+  const p = parseIntent(q);
+  try {
+    if (p.intent === 'unknown') return reply(`못 알아들었어요: ${String(q).slice(0, 40)}`, { intent: p.intent });
+    if (p.intent === 'status') {
+      if (dry) return reply('[dry] status', { intent: p.intent });
+      return reply(toText(await summarize('xp')), { intent: p.intent });
+    }
+    const plan = PLAN[p.intent];
+    const payload = { ...(plan.payload || {}) };
+    if (dry) {
+      const extra = p.intent === 'climate_on' && p.temp ? ` + set_temps ${p.temp}°` : '';
+      return reply(`[dry] ${plan.command} ${JSON.stringify(payload)}${extra}`, { intent: p.intent });
+    }
+    if (rateLimited()) return reply('명령이 너무 잦아요. 잠시 뒤에 다시 해 주세요', { intent: p.intent, limited: true });
+
+    // 잠든 차는 Owner API 로 먼저 깨운 뒤 현재 상태 확인
+    const s = await summarize('xp', { wake: true });
+    if (s.state !== 'online') return reply('차가 깨어나지 않아요. 잠시 뒤에 다시 해 주세요', { intent: p.intent, state: s.state });
+    const skip = alreadyDone(p.intent, s);
+    if (skip && !(p.intent === 'climate_on')) return reply(skip, { intent: p.intent, skipped: true });
+
+    const vin = await xpVin();
+    if (p.intent === 'climate_on' && p.temp) {
+      const t = await sendCommand(vin, 'set_temps', { driver_temp: p.temp, passenger_temp: p.temp });
+      if (!ok(t)) return reply('온도 설정에 실패했어요', { intent: p.intent, status: t?.status });
+    }
+    if (p.intent === 'climate_on' && s.climate_on === true) {
+      return reply(p.temp ? `공조는 켜져 있고 ${p.temp}도로 맞췄어요` : '공조는 이미 켜져 있어요', { intent: p.intent, skipped: true });
+    }
+    const r = await sendCommand(vin, plan.command, payload);
+    if (!ok(r)) {
+      const why = r?.body?.response?.reason || r?.body?.error || `HTTP ${r?.status}`;
+      return reply('명령이 실패했어요', { intent: p.intent, status: r?.status, why: String(why).slice(0, 120) });
+    }
+    const done = p.intent === 'climate_on' && p.temp ? `공조 ${p.temp}도로 켰어요` : plan.done;
+    return reply(done, { intent: p.intent, command: plan.command });
+  } catch (e) {
+    return reply('문제가 생겼어요. 잠시 뒤에 다시 해 주세요', { intent: p.intent, error: e.message.slice(0, 120) });
+  }
+}
+
+botRouter.post('/xp/say', express.text({ type: ['text/*'] }), handleSay);
+botRouter.get('/xp/say', handleSay);
