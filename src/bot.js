@@ -235,7 +235,7 @@ export function parseIntent(q) {
   if (/(앞|프렁크|프렁|본넷|보닛|프론트)/.test(t) && /열/.test(t)) return { intent: 'frunk' };
   if (/(뒤|트렁크|뒷)/.test(t) && /닫/.test(t)) return { intent: 'trunk_close' };
   if (/(뒤|트렁크|뒷)/.test(t) && /열/.test(t)) return { intent: 'trunk_open' };
-  if (/잠가|잠궈|잠그|잠금|잠갈|락걸/.test(t)) return { intent: 'lock' };
+  if (/잠가|잠궈|잠그|잠금|잠갈|락걸|문(을|좀)?닫|차(를|좀)?닫|문단속/.test(t)) return { intent: 'lock' };
   if (/(에어컨|공조|히터|시원|따뜻|난방|냉방|온도)/.test(t)) {
     if (/꺼|끄|끌|off|중지|멈/.test(t)) return { intent: 'climate_off' };
     return { intent: 'climate_on', temp: temp ? Number(temp[1]) : null };
