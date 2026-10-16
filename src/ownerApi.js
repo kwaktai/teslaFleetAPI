@@ -37,6 +37,8 @@ function h2Request(urlString, { method = 'GET', headers = {}, body } = {}) {
     const req = client.request({
       ':method': method,
       ':path': url.pathname + url.search,
+      // Node 기본값은 ':authority' 에 ':443' 을 붙이는데, Tesla envoy 는 이걸 404 로 거부합니다.
+      ':authority': url.host,
       'user-agent': UA,
       'x-tesla-user-agent': X_TESLA_UA,
       accept: 'application/json',
