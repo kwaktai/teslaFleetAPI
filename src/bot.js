@@ -293,6 +293,63 @@ async function xpVin() {
   return v.vin;
 }
 
+
+// ---------- 깨우기·명령 재시도 (시리 25초 제한) ----------
+const SAY_BUDGET_MS = 25_000;
+const ASLEEP_MSG = '차가 아직 잠자고 있어요. 다시 말해주세요';
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+function withTimeout(promise, ms) {
+  return Promise.race([promise, sleepMs(Math.max(0, ms)).then(() => ({ status: 0, body: { error: 'budget timeout' }, timedOut: true }))]);
+}
+
+// products 의 online 표시는 믿지 않고, Owner vehicle_data 가 실제로 200 을 줄 때만 깨어 있다고 봅니다.
+// wake_up 을 보낸 뒤 2초 간격으로 최대 30초(남은 예산 안에서) 데이터를 확인합니다.
+async function ensureAwake(deadline) {
+  const { source, token, list } = await getProducts();
+  const v = findVehicle(list, aliases.get('xp'));
+  if (!v) throw new Error('Xp 를 찾을 수 없어요');
+  const name = v.display_name || 'Xp';
+  const tryData = async () => {
+    const r = await withTimeout(readData(source, token, v), Math.min(8000, deadline - Date.now()));
+    return r.status === 200 && r.body?.response ? r.body.response : null;
+  };
+  // 이미 데이터를 주면 깨어 있는 것
+  let data = await tryData().catch(() => null);
+  if (data) return { vin: v.vin, woke: false, summary: flatten(name, 'online', data) };
+
+  const waitUntil = Math.min(deadline - 3000, Date.now() + 30_000);
+  const wake = async () => {
+    try {
+      await withTimeout(doWake(source, token, v), Math.min(6000, deadline - Date.now()));
+    } catch {
+      // 다음 확인에서 판단
+    }
+  };
+  await wake();
+  let n = 0;
+  while (Date.now() + 2000 < waitUntil) {
+    await sleepMs(2000);
+    data = await tryData().catch(() => null);
+    if (data) return { vin: v.vin, woke: true, summary: flatten(name, 'online', data) };
+    if (++n % 5 === 0) await wake(); // 10초마다 wake_up 다시
+  }
+  return null;
+}
+
+const isDeadlineError = (r) =>
+  r?.timedOut || r?.status === 408 || r?.status === 504 ||
+  /deadline|timeout|timed out|offline|asleep|unavailable/i.test(JSON.stringify(r?.body || '').slice(0, 500));
+
+async function sendWithRetry(vin, command, payload, deadline) {
+  let r = await withTimeout(sendCommand(vin, command, payload).catch((e) => ({ status: 0, body: { error: e.message } })), deadline - Date.now());
+  if (ok(r) || !isDeadlineError(r) || deadline - Date.now() < 8000) return { r, retried: false };
+  // 다시 깨우고 한 번만 재시도
+  const awake = await ensureAwake(deadline - 4000);
+  if (!awake) return { r, retried: true, asleep: true };
+  r = await withTimeout(sendCommand(vin, command, payload).catch((e) => ({ status: 0, body: { error: e.message } })), deadline - Date.now());
+  return { r, retried: true };
+}
+
 async function handleSay(req, res) {
   const q = (req.body && (req.body.q ?? (typeof req.body === 'string' ? req.body : ''))) || req.query.q || '';
   const dry = req.query.dry === '1';
@@ -315,27 +372,32 @@ async function handleSay(req, res) {
     }
     if (rateLimited()) return reply('명령이 너무 잦아요. 잠시 뒤에 다시 해 주세요', { intent: p.intent, limited: true });
 
-    // 잠든 차는 Owner API 로 먼저 깨운 뒤 현재 상태 확인
-    const s = await summarize('xp', { wake: true });
-    if (s.state !== 'online') return reply('차가 깨어나지 않아요. 잠시 뒤에 다시 해 주세요', { intent: p.intent, state: s.state });
+    // 명령 전: Owner wake_up + vehicle_data 가 실제로 응답할 때까지 대기 (전체 25초 제한)
+    const deadline = Date.now() + SAY_BUDGET_MS;
+    const awake = await ensureAwake(deadline);
+    if (!awake) return reply(ASLEEP_MSG, { intent: p.intent, asleep: true });
+    const s = awake.summary;
+    const tail = awake.woke ? '. 깨우는 중이라 조금 걸렸어요' : '';
     const skip = alreadyDone(p.intent, s);
-    if (skip && !(p.intent === 'climate_on')) return reply(skip, { intent: p.intent, skipped: true });
+    if (skip && !(p.intent === 'climate_on')) return reply(skip + tail, { intent: p.intent, skipped: true, woke: awake.woke });
 
-    const vin = await xpVin();
+    const vin = awake.vin;
     if (p.intent === 'climate_on' && p.temp) {
-      const t = await sendCommand(vin, 'set_temps', { driver_temp: p.temp, passenger_temp: p.temp });
-      if (!ok(t)) return reply('온도 설정에 실패했어요', { intent: p.intent, status: t?.status });
+      const t = await sendWithRetry(vin, 'set_temps', { driver_temp: p.temp, passenger_temp: p.temp }, deadline);
+      if (t.asleep || (t.r?.timedOut && !ok(t.r))) return reply(ASLEEP_MSG, { intent: p.intent, step: 'set_temps' });
+      if (!ok(t.r)) return reply('온도 설정에 실패했어요', { intent: p.intent, status: t.r?.status, why: String(t.r?.body?.error || t.r?.body?.response?.reason || '').slice(0, 120) });
     }
     if (p.intent === 'climate_on' && s.climate_on === true) {
-      return reply(p.temp ? `공조는 켜져 있고 ${p.temp}도로 맞췄어요` : '공조는 이미 켜져 있어요', { intent: p.intent, skipped: true });
+      return reply((p.temp ? `공조는 켜져 있고 ${p.temp}도로 맞췄어요` : '공조는 이미 켜져 있어요') + tail, { intent: p.intent, skipped: true });
     }
-    const r = await sendCommand(vin, plan.command, payload);
+    const { r, retried, asleep } = await sendWithRetry(vin, plan.command, payload, deadline);
+    if (asleep || (r?.timedOut && !ok(r))) return reply(ASLEEP_MSG, { intent: p.intent, retried });
     if (!ok(r)) {
       const why = r?.body?.response?.reason || r?.body?.error || `HTTP ${r?.status}`;
-      return reply('명령이 실패했어요', { intent: p.intent, status: r?.status, why: String(why).slice(0, 120) });
+      return reply('명령이 실패했어요', { intent: p.intent, status: r?.status, retried, why: String(why).slice(0, 120) });
     }
     const done = p.intent === 'climate_on' && p.temp ? `공조 ${p.temp}도로 켰어요` : plan.done;
-    return reply(done, { intent: p.intent, command: plan.command });
+    return reply(done + tail, { intent: p.intent, command: plan.command, woke: awake.woke, retried });
   } catch (e) {
     return reply('문제가 생겼어요. 잠시 뒤에 다시 해 주세요', { intent: p.intent, error: e.message.slice(0, 120) });
   }

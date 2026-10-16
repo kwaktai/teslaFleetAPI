@@ -36,4 +36,5 @@ exec tesla-http-proxy \
   -tls-key "$TLS_KEY" \
   -host 0.0.0.0 \
   -port "$PORT" \
+  -timeout "${PROXY_TIMEOUT:-15s}" \
   -verbose
