@@ -353,6 +353,64 @@ async function sendWithRetry(vin, command, payload, deadline) {
   return { r, retried: true };
 }
 
+const R = (text, extra = {}) => ({ text, extra });
+async function runIntent(p, dry) {
+    if (p.intent === 'unknown') return R(`못 알아들었어요: ${String(p.raw || '').slice(0, 40)}`, { intent: p.intent });
+    if (p.intent === 'status') {
+      if (dry) return R('[dry] status', { intent: p.intent });
+      return R(toText(await summarize('xp')), { intent: p.intent });
+    }
+    const plan = PLAN[p.intent];
+    const payload = { ...(plan.payload || {}) };
+    if (dry) {
+      const extra = p.intent === 'climate_on' && p.temp ? ` + set_temps ${p.temp}°` : '';
+      return R(`[dry] ${plan.command} ${JSON.stringify(payload)}${extra}`, { intent: p.intent });
+    }
+
+    // 명령 전: Owner wake_up + vehicle_data 가 실제로 응답할 때까지 대기 (전체 25초 제한)
+    const deadline = Date.now() + SAY_BUDGET_MS;
+    const awake = await ensureAwake(deadline);
+    if (!awake) return R(ASLEEP_MSG, { intent: p.intent, asleep: true });
+    const s = awake.summary;
+    const tail = awake.woke ? '. 깨우는 중이라 조금 걸렸어요' : '';
+    const skip = alreadyDone(p.intent, s);
+    if (skip && !(p.intent === 'climate_on')) return R(skip + tail, { intent: p.intent, skipped: true, woke: awake.woke });
+
+    const vin = awake.vin;
+    if (p.intent === 'climate_on' && p.temp) {
+      const t = await sendWithRetry(vin, 'set_temps', { driver_temp: p.temp, passenger_temp: p.temp }, deadline);
+      if (t.asleep || (t.r?.timedOut && !ok(t.r))) return R(ASLEEP_MSG, { intent: p.intent, step: 'set_temps' });
+      if (!ok(t.r)) return R('온도 설정에 실패했어요', { intent: p.intent, status: t.r?.status, why: String(t.r?.body?.error || t.r?.body?.response?.reason || '').slice(0, 120) });
+    }
+    if (p.intent === 'climate_on' && s.climate_on === true) {
+      return R((p.temp ? `공조는 켜져 있고 ${p.temp}도로 맞췄어요` : '공조는 이미 켜져 있어요') + tail, { intent: p.intent, skipped: true });
+    }
+    const { r, retried, asleep } = await sendWithRetry(vin, plan.command, payload, deadline);
+    if (asleep || (r?.timedOut && !ok(r))) return R(ASLEEP_MSG, { intent: p.intent, retried });
+    if (!ok(r)) {
+      const why = r?.body?.response?.reason || r?.body?.error || `HTTP ${r?.status}`;
+      return R('명령이 실패했어요', { intent: p.intent, status: r?.status, retried, why: String(why).slice(0, 120) });
+    }
+    const done = p.intent === 'climate_on' && p.temp ? `공조 ${p.temp}도로 켰어요` : plan.done;
+    return R(done + tail, { intent: p.intent, command: plan.command, woke: awake.woke, retried });
+}
+
+// "앞에 열어 주고 뒤에 열어 줘" -> 조각별 의도. 동사를 생략한 앞 조각은 뒤 조각의 마지막 말을 빌려옵니다.
+export function splitIntents(q) {
+  const parts = String(q || '').split(/\s*(?:그리고|,|및|이랑|랑|하고\s|해\s?주고\s?|주고\s?|고\s)\s*/).map((x) => x.trim()).filter(Boolean);
+  const out = [];
+  parts.forEach((part, i) => {
+    let p = parseIntent(part);
+    if (p.intent === 'unknown') {
+      const next = parts.slice(i + 1).find(Boolean);
+      const verb = next ? next.split(/\s+/).slice(-2).join(' ') : '';
+      if (verb) p = parseIntent(part + ' ' + verb);
+    }
+    if (p.intent !== 'unknown') out.push(p);
+  });
+  return out;
+}
+
 async function handleSay(req, res) {
   const q = (req.body && (req.body.q ?? (typeof req.body === 'string' ? req.body : ''))) || req.query.q || '';
   const dry = req.query.dry === '1';
@@ -360,49 +418,24 @@ async function handleSay(req, res) {
     logSiri({ q, dry, siri: !!req.siri, reply: text, ...extra });
     res.type('text/plain; charset=utf-8').send(text);
   };
-  const p = parseIntent(q);
+  let list = splitIntents(q);
+  if (list.length <= 1) list = [{ ...parseIntent(q), raw: q }];
   try {
-    if (p.intent === 'unknown') return reply(`못 알아들었어요: ${String(q).slice(0, 40)}`, { intent: p.intent });
-    if (p.intent === 'status') {
-      if (dry) return reply('[dry] status', { intent: p.intent });
-      return reply(toText(await summarize('xp')), { intent: p.intent });
+    if (!dry && list.some((p) => p.intent !== 'unknown' && p.intent !== 'status') && rateLimited())
+      return reply('명령이 너무 잦아요. 잠시 뒤에 다시 해 주세요', { intent: list.map((p) => p.intent).join('+'), limited: true });
+    const texts = [];
+    const extras = [];
+    for (let i = 0; i < list.length; i++) {
+      if (i > 0 && !dry) await sleepMs(1500);
+      const { text, extra } = await runIntent(list[i], dry);
+      texts.push(text);
+      extras.push(extra);
+      if (text === ASLEEP_MSG) break;
     }
-    const plan = PLAN[p.intent];
-    const payload = { ...(plan.payload || {}) };
-    if (dry) {
-      const extra = p.intent === 'climate_on' && p.temp ? ` + set_temps ${p.temp}°` : '';
-      return reply(`[dry] ${plan.command} ${JSON.stringify(payload)}${extra}`, { intent: p.intent });
-    }
-    if (rateLimited()) return reply('명령이 너무 잦아요. 잠시 뒤에 다시 해 주세요', { intent: p.intent, limited: true });
-
-    // 명령 전: Owner wake_up + vehicle_data 가 실제로 응답할 때까지 대기 (전체 25초 제한)
-    const deadline = Date.now() + SAY_BUDGET_MS;
-    const awake = await ensureAwake(deadline);
-    if (!awake) return reply(ASLEEP_MSG, { intent: p.intent, asleep: true });
-    const s = awake.summary;
-    const tail = awake.woke ? '. 깨우는 중이라 조금 걸렸어요' : '';
-    const skip = alreadyDone(p.intent, s);
-    if (skip && !(p.intent === 'climate_on')) return reply(skip + tail, { intent: p.intent, skipped: true, woke: awake.woke });
-
-    const vin = awake.vin;
-    if (p.intent === 'climate_on' && p.temp) {
-      const t = await sendWithRetry(vin, 'set_temps', { driver_temp: p.temp, passenger_temp: p.temp }, deadline);
-      if (t.asleep || (t.r?.timedOut && !ok(t.r))) return reply(ASLEEP_MSG, { intent: p.intent, step: 'set_temps' });
-      if (!ok(t.r)) return reply('온도 설정에 실패했어요', { intent: p.intent, status: t.r?.status, why: String(t.r?.body?.error || t.r?.body?.response?.reason || '').slice(0, 120) });
-    }
-    if (p.intent === 'climate_on' && s.climate_on === true) {
-      return reply((p.temp ? `공조는 켜져 있고 ${p.temp}도로 맞췄어요` : '공조는 이미 켜져 있어요') + tail, { intent: p.intent, skipped: true });
-    }
-    const { r, retried, asleep } = await sendWithRetry(vin, plan.command, payload, deadline);
-    if (asleep || (r?.timedOut && !ok(r))) return reply(ASLEEP_MSG, { intent: p.intent, retried });
-    if (!ok(r)) {
-      const why = r?.body?.response?.reason || r?.body?.error || `HTTP ${r?.status}`;
-      return reply('명령이 실패했어요', { intent: p.intent, status: r?.status, retried, why: String(why).slice(0, 120) });
-    }
-    const done = p.intent === 'climate_on' && p.temp ? `공조 ${p.temp}도로 켰어요` : plan.done;
-    return reply(done + tail, { intent: p.intent, command: plan.command, woke: awake.woke, retried });
+    if (list.length === 1) return reply(texts[0], extras[0]);
+    return reply(texts.join(', '), { intent: list.map((p) => p.intent).join('+'), steps: extras });
   } catch (e) {
-    return reply('문제가 생겼어요. 잠시 뒤에 다시 해 주세요', { intent: p.intent, error: e.message.slice(0, 120) });
+    return reply('문제가 생겼어요. 잠시 뒤에 다시 해 주세요', { error: e.message.slice(0, 120) });
   }
 }
 
