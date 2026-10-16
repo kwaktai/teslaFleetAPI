@@ -1,16 +1,19 @@
 import express from 'express';
 import { config } from './config.js';
-import { products, vehicleData, wakeUp, DEFAULT_ENDPOINTS } from './ownerApi.js';
-import { ownerAccessToken } from './ownerStore.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fleetFetch } from './tesla.js';
+import { DEFAULT_ENDPOINTS } from './ownerApi.js';
 
-// 봇 전용 라우터. 조회는 무료 Owner API 만 사용하고 Fleet API 로 넘어가지 않습니다.
-// 차를 깨우지 않으며, force_wake=1 일 때만 Owner API wake_up 을 호출합니다.
+// 봇 전용 라우터. Fleet API(유료)로 조회하되 캐시로 호출을 최소화합니다.
+// 상태는 차량 목록(1회로 전 차량, 60초 캐시)으로 보고, vehicle_data 는 online 일 때만 부릅니다.
+// 차를 깨우지 않으며, force_wake=1 일 때만 Fleet wake_up 을 호출합니다.
 const DEFAULT_ALIASES = { kana: '1492931239318942', xp: '3462872885153061' };
 const TTL_ACTIVE_MS = 30_000;
-const TTL_ONLINE_MS = 60_000;
-const PRODUCTS_TTL_MS = 30_000;
+const TTL_ONLINE_MS = 120_000;
+const PRODUCTS_TTL_MS = 60_000;
 
-// 값은 Owner API 차량 id 또는 VIN. .env VEHICLE_ALIASES 가 기본값을 덮어씁니다.
+// 값은 차량 id 또는 VIN. .env VEHICLE_ALIASES 가 기본값을 덮어씁니다.
 function loadAliases() {
   const map = new Map(Object.entries(DEFAULT_ALIASES));
   for (const entry of (config.vehicleAliases || '').split(',')) {
@@ -25,6 +28,11 @@ function loadAliases() {
 const aliases = loadAliases();
 
 let productsCache = { at: 0, list: null, pending: null };
+async function products() {
+  const { status, body } = await fleetFetch('/api/1/vehicles');
+  if (status !== 200 || !Array.isArray(body?.response)) throw new Error(`Fleet 차량 목록 실패 (HTTP ${status})`);
+  return body.response;
+}
 async function getProducts(token, fresh) {
   if (!fresh && productsCache.list && Date.now() - productsCache.at < PRODUCTS_TTL_MS) {
     return productsCache.list;
@@ -48,7 +56,20 @@ function findVehicle(list, ref) {
   return list.find((v) => String(v.id_s || v.id) === String(ref) || String(v.vehicle_id) === String(ref) || v.vin?.toUpperCase() === r);
 }
 
+const cacheFile = path.join(config.dataDir, 'bot-cache.json');
 const cache = new Map(); // alias -> { at, summary }
+try {
+  for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(cacheFile, 'utf8')))) cache.set(k, v);
+} catch {
+  // 캐시 파일 없음
+}
+function persist() {
+  try {
+    fs.writeFileSync(cacheFile, JSON.stringify(Object.fromEntries(cache)), { mode: 0o600 });
+  } catch (e) {
+    console.warn(`bot-cache 저장 실패: ${e.message}`);
+  }
+}
 const mi2km = (mi) => (typeof mi === 'number' ? Math.round(mi * 1.609344 * 10) / 10 : null);
 const ACTIVE_SHIFT = new Set(['D', 'R', 'N']);
 
@@ -87,8 +108,7 @@ function withAge(entry, extra = {}) {
 async function summarize(alias, { fresh = false, wake = false } = {}) {
   const ref = aliases.get(alias);
   if (!ref) throw Object.assign(new Error(`알 수 없는 별칭: ${alias}`), { status: 404 });
-  const token = await ownerAccessToken();
-  if (!token) throw Object.assign(new Error('Owner API 가 연결되어 있지 않습니다'), { status: 503 });
+  const token = null;
 
   const cached = cache.get(alias);
   // 캐시가 TTL 안이면 Tesla 호출 없이 바로 반환
@@ -100,12 +120,12 @@ async function summarize(alias, { fresh = false, wake = false } = {}) {
   const list = await getProducts(token, fresh || wake);
   const v = findVehicle(list, ref);
   if (!v) throw Object.assign(new Error(`차량을 찾을 수 없습니다: ${alias}`), { status: 404 });
-  const id = String(v.id_s || v.id);
+  const id = v.vin || String(v.id_s || v.id);
   const name = v.display_name || alias;
   let state = v.state;
 
   if (state !== 'online' && wake) {
-    await wakeUp(token, id);
+    await fleetFetch(`/api/1/vehicles/${encodeURIComponent(id)}/wake_up`, { method: 'POST' });
     for (let i = 0; i < 10 && state !== 'online'; i++) {
       await new Promise((r) => setTimeout(r, 3000));
       state = findVehicle(await getProducts(token, true), ref)?.state || state;
@@ -118,13 +138,16 @@ async function summarize(alias, { fresh = false, wake = false } = {}) {
     return { ...flatten(name, state, {}), cached_ago_s: null };
   }
 
-  const { status, body } = await vehicleData(token, id, DEFAULT_ENDPOINTS);
+  const { status, body } = await fleetFetch(
+    `/api/1/vehicles/${encodeURIComponent(id)}/vehicle_data?endpoints=${encodeURIComponent(DEFAULT_ENDPOINTS)}`
+  );
   if (status !== 200 || !body?.response) {
     if (cached) return withAge(cached, { state: status === 408 ? 'asleep' : state });
     return { ...flatten(name, status === 408 ? 'asleep' : state, {}), cached_ago_s: null, error: `HTTP ${status}` };
   }
   const entry = { at: Date.now(), summary: flatten(name, 'online', body.response) };
   cache.set(alias, entry);
+  persist();
   return withAge(entry);
 }
 
@@ -144,7 +167,7 @@ function toText(s) {
     if (s.shift_state && s.shift_state !== 'P') parts.push(`주행 ${s.shift_state} ${s.speed ?? 0}mph`);
     if (s.odometer_km != null) parts.push(`누적 ${Math.round(s.odometer_km).toLocaleString('ko-KR')}km`);
   }
-  if (s.cached_ago_s) parts.push(`${s.cached_ago_s}초 전`);
+  if (s.cached_ago_s) parts.push(s.cached_ago_s >= 3600 ? `${Math.round(s.cached_ago_s / 3600)}시간 전` : s.cached_ago_s >= 60 ? `${Math.round(s.cached_ago_s / 60)}분 전` : `${s.cached_ago_s}초 전`);
   return parts.join(', ');
 }
 
