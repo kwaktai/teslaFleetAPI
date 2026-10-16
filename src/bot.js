@@ -236,6 +236,7 @@ export function parseIntent(q) {
   if (/(뒤|트렁크|뒷)/.test(t) && /닫/.test(t)) return { intent: 'trunk_close' };
   if (/(뒤|트렁크|뒷)/.test(t) && /열/.test(t)) return { intent: 'trunk_open' };
   if (/잠가|잠궈|잠그|잠금|잠갈|락걸|문(을|좀)?닫|차(를|좀)?닫|문단속/.test(t)) return { intent: 'lock' };
+  if (/센트리|감시모드|보초/.test(t)) return { intent: /꺼|끄|끌|off|해제|중지/.test(t) ? 'sentry_off' : 'sentry_on' };
   if (/(에어컨|공조|히터|시원|따뜻|난방|냉방|온도)/.test(t)) {
     if (/꺼|끄|끌|off|중지|멈/.test(t)) return { intent: 'climate_off' };
     return { intent: 'climate_on', temp: temp ? Number(temp[1]) : null };
@@ -250,6 +251,8 @@ const PLAN = {
   trunk_close: { command: 'actuate_trunk', payload: { which_trunk: 'rear' }, done: '트렁크 닫았어요' },
   lock: { command: 'door_lock', done: '문 잠갔어요' },
   unlock: { command: 'door_unlock', done: '문 열었어요' },
+  sentry_on: { command: 'set_sentry_mode', payload: { on: true }, done: '센트리 모드 켰어요' },
+  sentry_off: { command: 'set_sentry_mode', payload: { on: false }, done: '센트리 모드 껐어요' },
   climate_on: { command: 'auto_conditioning_start', done: '공조 켰어요' },
   climate_off: { command: 'auto_conditioning_stop', done: '공조 껐어요' },
 };
