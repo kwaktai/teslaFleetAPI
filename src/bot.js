@@ -233,14 +233,17 @@ export function parseIntent(q) {
   if (!t) return { intent: 'unknown' };
   if (/잠금해제|잠금풀|언락|문(을)?열/.test(t)) return { intent: 'unlock' };
   if (/(앞|프렁크|프렁|본넷|보닛|프론트)/.test(t) && /열/.test(t)) return { intent: 'frunk' };
-  if (/(뒤|트렁크|뒷)/.test(t) && /닫/.test(t)) return { intent: 'trunk_close' };
-  if (/(뒤|트렁크|뒷)/.test(t) && /열/.test(t)) return { intent: 'trunk_open' };
+  // 지에 = 시리가 '뒤에'를 잘못 알아들은 경우
+  if (/(뒤|트렁크|뒷|지에)/.test(t) && /닫/.test(t)) return { intent: 'trunk_close' };
+  if (/(뒤|트렁크|뒷|지에)/.test(t) && /열/.test(t)) return { intent: 'trunk_open' };
   if (/잠가|잠궈|잠그|잠금|잠갈|락걸|문(을|좀)?닫|차(를|좀)?닫|문단속/.test(t)) return { intent: 'lock' };
-  if (/센트리|감시모드|보초/.test(t)) return { intent: /꺼|끄|끌|off|해제|중지/.test(t) ? 'sentry_off' : 'sentry_on' };
+  // 센출 = 시리가 '센트리'를 잘못 알아들은 경우
+  if (/센트리|센출|감시모드|보초/.test(t)) return { intent: /꺼|끄|끌|off|해제|중지/.test(t) ? 'sentry_off' : 'sentry_on' };
   if (/(에어컨|공조|히터|시원|따뜻|난방|냉방|온도)/.test(t)) {
     if (/꺼|끄|끌|off|중지|멈/.test(t)) return { intent: 'climate_off' };
     return { intent: 'climate_on', temp: temp ? Number(temp[1]) : null };
   }
+  if (/노래|음악|미디어/.test(t)) return { intent: 'media_toggle' };
   if (/상태|배터리|어때|어떄|충전|얼마|몇/.test(t)) return { intent: 'status' };
   return { intent: 'unknown' };
 }
@@ -255,6 +258,7 @@ const PLAN = {
   sentry_off: { command: 'set_sentry_mode', payload: { on: false }, done: '센트리 모드 껐어요' },
   climate_on: { command: 'auto_conditioning_start', done: '공조 켰어요' },
   climate_off: { command: 'auto_conditioning_stop', done: '공조 껐어요' },
+  media_toggle: { command: 'media_toggle_playback', done: '재생을 전환했어요' },
 };
 
 // 이미 원하는 상태면 생략할 문장
