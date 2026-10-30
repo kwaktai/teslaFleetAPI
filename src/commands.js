@@ -125,7 +125,12 @@ async function waitUntilOnline(vin) {
 // 이미 깨어 있으면 추가 호출 없이 첫 시도로 끝나므로 지연이 없습니다.
 export async function sendCommand(vehicleTag, command, payload, { wake = false } = {}) {
   const vin = await resolveVehicle(vehicleTag);
-  const body = payload && Object.keys(payload).length ? payload : {};
+  const body = payload && Object.keys(payload).length ? { ...payload } : {};
+
+  // navigation_gps_request 는 order 가 없으면 1(새 목적지)로 둡니다.
+  if (command === 'navigation_gps_request' && body.order == null) {
+    body.order = 1;
+  }
 
   const first = await deliver(vin, command, body);
   if (!wake || !looksAsleep(first)) return first;

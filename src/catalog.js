@@ -95,7 +95,7 @@ export const COMMAND_GROUPS = [
       { name: "honk_horn", label: "경적", params: [], choices: [], route: "proxy" },
       { name: "remote_start_drive", label: "원격 주행 활성화", params: [], choices: [], route: "proxy" },
       { name: "trigger_homelink", label: "홈링크 (차고문 등)", params: [{"name": "lat", "type": "숫자", "required": true}, {"name": "lon", "type": "숫자", "required": true}], choices: [], route: "proxy" },
-      { name: "navigation_request", label: "목적지 전송", params: [], choices: [], route: "proxy", note: "프록시가 서명 없이 Tesla REST 로 전달" },
+      { name: "navigation_request", label: "목적지 전송", params: [], choices: [], route: "rest", note: "서명 불필요 — Fleet REST 로 직접 전달 (프록시는 ErrCommandUseRESTAPI 이중 응답)" },
       { name: "set_vehicle_name", label: "차량 이름 변경", params: [{"name": "vehicle_name", "type": "문자열", "required": true}], choices: [], route: "proxy" },
       { name: "schedule_software_update", label: "소프트웨어 업데이트 예약", params: [{"name": "offset_sec", "type": "숫자", "required": true}], choices: [], route: "proxy" },
       { name: "cancel_software_update", label: "업데이트 예약 취소", params: [], choices: [], route: "proxy" },
