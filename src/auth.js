@@ -16,7 +16,7 @@ const PUBLIC_PATHS = new Set([
   '/healthz',
 ]);
 
-const SIRI_PATHS = /^\/bot\/xp\/(say|summary)\/?$/i;
+const SIRI_PATHS = /^\/bot\/xp\/(say|summary|nav)\/?$/i;
 
 let apiKey = '';
 
@@ -72,7 +72,7 @@ export function requireApiKey(req, res, next) {
   const header = req.get('X-API-Key');
   if (header && safeEqual(header, apiKey)) return next();
 
-  // 아이폰(시리) 전용 키: Xp 의 say/summary 만 허용, 나머지는 403
+  // 아이폰(시리) 전용 키: Xp 의 say/summary/nav 만 허용, 나머지는 403
   const siriKey = (process.env.SIRI_API_KEY || '').trim();
   if (header && siriKey && safeEqual(header, siriKey)) {
     if (SIRI_PATHS.test(req.path)) {
