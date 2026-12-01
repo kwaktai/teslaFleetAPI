@@ -1,0 +1,492 @@
+// KakaoMap share text -> place name + road address. fetch is injected; no network and no car.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+
+const {
+  KAKAO_SHORT_TIMEOUT_MS,
+  KAKAO_PLACE_TIMEOUT_MS,
+  KAKAO_RESOLVE_BUDGET_MS,
+  KAKAO_MAX_REDIRECTS,
+  KAKAO_BRIDGE_DESCRIPTION,
+  kakaoNavRuntime,
+  extractPlaceId,
+  findKakaoTarget,
+  fallbackKakaoText,
+  parsePlaceHtml,
+  parseCoords,
+  resolveKakaoShare,
+} = await import('../src/kakaoNav.js');
+
+kakaoNavRuntime.fetch = () => {
+  throw new Error('global fetch blocked');
+};
+
+assert.equal(KAKAO_SHORT_TIMEOUT_MS, 3_000);
+assert.equal(KAKAO_PLACE_TIMEOUT_MS, 3_000);
+assert.equal(KAKAO_RESOLVE_BUDGET_MS, 5_000);
+assert.equal(KAKAO_MAX_REDIRECTS, 3);
+assert.ok(KAKAO_RESOLVE_BUDGET_MS < 25_000);
+
+const botSrc = fs.readFileSync(new URL('../src/bot.js', import.meta.url), 'utf8');
+const kakaoSrc = fs.readFileSync(new URL('../src/kakaoNav.js', import.meta.url), 'utf8');
+assert.match(botSrc, /const deadline = Date\.now\(\) \+ SAY_BUDGET_MS/);
+assert.equal(kakaoSrc.includes('navigation_gps_request('), false);
+
+const NOBLE = {
+  share: '[카카오맵] 노블발렌티 대치점 https://kko.to/_7zylEDwb4',
+  code: '_7zylEDwb4',
+  id: '863978973',
+  name: '노블발렌티 대치점',
+  address: '서울 강남구 영동대로 325 S타워 지하1층',
+  lon: 127.06556320330435,
+  lat: 37.503307206862,
+};
+const CHEONGDAM = {
+  share: '[카카오맵] 청담이룸의원 https://kko.to/uQJ6bS02P_',
+  code: 'uQJ6bS02P_',
+  id: '2085053495',
+  name: '청담이룸의원',
+  address: '서울 강남구 삼성로 620 2층',
+  lon: 127.05262431791776,
+  lat: 37.514965471363915,
+};
+
+function placeHtml(place, { address = place.address, name = place.name, image } = {}) {
+  const m = image ?? `http://staticmap.kakao.com/staticmap/og?type=place&amp;srs=wgs84&amp;size=400x200&amp;service=placeweb&amp;m=${place.lon}%2C${place.lat}`;
+  return `<!doctype html><html><head>
+<meta content="${name}" property="og:title">
+<meta content='${address}' property='og:description'>
+<meta name="twitter:image" content="${m}">
+</head><body><!-- SECRET_HTML_MARKER set-cookie: session=sekrit --><p>${KAKAO_BRIDGE_DESCRIPTION}</p></body></html>`;
+}
+
+function redirect(id) {
+  return new Response('SECRET_SHORT_BODY', {
+    status: 301,
+    headers: {
+      location: `https://applink.map.kakao.com/place?id=${id}&t_src=share&t_ch=copy_url&t_obj=place`,
+      'set-cookie': 'session=sekrit; HttpOnly',
+    },
+  });
+}
+
+function routesFor(place, html = placeHtml(place)) {
+  return [
+    {
+      match: (u) => u === `https://kko.to/${place.code}`,
+      handle: () => redirect(place.id),
+    },
+    {
+      match: (u) => u === `https://place.map.kakao.com/${place.id}`,
+      handle: () => new Response(html, {
+        status: 200,
+        headers: { 'content-type': 'text/html', 'set-cookie': 'session=sekrit' },
+      }),
+    },
+  ];
+}
+
+function mockFetch(routes) {
+  const calls = [];
+  const fn = async (url, init = {}) => {
+    const u = String(url);
+    calls.push({ url: u, method: init.method || 'GET', redirect: init.redirect, headers: { ...(init.headers || {}) } });
+    if (init.method && init.method !== 'GET') throw new Error(`method ${init.method}`);
+    const route = routes.find((r) => r.match(u));
+    if (!route) throw new Error(`unexpected url ${u}`);
+    return route.handle(u, init);
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+function assertClean(result) {
+  const dumped = JSON.stringify(result);
+  for (const secret of ['SECRET_HTML_MARKER', 'SECRET_SHORT_BODY', 'sekrit', 'set-cookie', '<meta', 'staticmap', 't_src', 'User-Agent', 'navigation_gps']) {
+    assert.equal(dumped.includes(secret), false, secret);
+  }
+}
+
+function assertBrowserGet(call) {
+  assert.equal(call.method, 'GET');
+  assert.match(call.headers['User-Agent'] || '', /Mozilla\/5\.0/);
+  assert.match(call.headers['User-Agent'] || '', /Chrome\//);
+  const keys = Object.keys(call.headers).map((k) => k.toLowerCase());
+  assert.equal(keys.includes('cookie'), false);
+  assert.equal(keys.includes('authorization'), false);
+  assert.equal(keys.includes('x-api-key'), false);
+}
+
+async function within(ms, fn) {
+  let timer;
+  try {
+    return await Promise.race([
+      fn(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('test watchdog')), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+assert.deepEqual(extractPlaceId('https://applink.map.kakao.com/place?id=863978973&t_src=share'), { id: '863978973' });
+assert.deepEqual(extractPlaceId('https://applink.map.kakao.com/place?t_obj=place&id=2085053495'), { id: '2085053495' });
+assert.deepEqual(extractPlaceId('https://place.map.kakao.com/863978973'), { id: '863978973' });
+assert.equal(extractPlaceId('https://applink.map.kakao.com/place?id=abc')?.invalid, true);
+assert.equal(extractPlaceId('https://place.map.kakao.com/main/v/863978973'), null);
+assert.equal(parseCoords('http://staticmap.kakao.com/og?m=127.06556320330435%2C37.503307206862').lon, NOBLE.lon);
+assert.equal(parseCoords('http://staticmap.kakao.com/og?m=127.06556320330435%2C37.503307206862').lat, NOBLE.lat);
+assert.deepEqual(parseCoords('http://staticmap.kakao.com/og?m=999%2C999'), {});
+
+{
+  const parsed = parsePlaceHtml(placeHtml(NOBLE));
+  assert.equal(parsed.name, NOBLE.name);
+  assert.equal(parsed.address, NOBLE.address);
+  assert.equal(parsed.lon, NOBLE.lon);
+  assert.equal(parsed.lat, NOBLE.lat);
+  const swapped = parsePlaceHtml('<meta content="이름 &amp; 상호" property="og:title"><meta property="og:description" content="서울 &amp; 강남">');
+  assert.equal(swapped.name, '이름 & 상호');
+  assert.equal(swapped.address, '서울 & 강남');
+}
+
+for (const place of [NOBLE, CHEONGDAM]) {
+  const fetchImpl = mockFetch(routesFor(place));
+  const result = await resolveKakaoShare(place.share, { fetch: fetchImpl });
+  assert.equal(result.kakao, true);
+  assert.equal(result.resolved, true);
+  assert.equal(result.text, `${place.name} ${place.address}`);
+  assert.equal(result.id, place.id);
+  assert.equal(result.name, place.name);
+  assert.equal(result.address, place.address);
+  assert.equal(result.lon, place.lon);
+  assert.equal(result.lat, place.lat);
+  assert.equal(result.text.includes('kko.to'), false);
+  assert.equal(result.text.includes('[카카오맵]'), false);
+  assert.equal(result.text.includes(String(place.lon)), false);
+  assert.deepEqual(fetchImpl.calls.map((c) => c.url), [
+    `https://kko.to/${place.code}`,
+    `https://place.map.kakao.com/${place.id}`,
+  ]);
+  assert.equal(fetchImpl.calls[0].redirect, 'manual');
+  assert.equal(fetchImpl.calls[1].redirect, 'manual');
+  for (const call of fetchImpl.calls) assertBrowserGet(call);
+  assert.equal(fetchImpl.calls.some((c) => c.url.includes('/main/v/')), false);
+  assert.equal(fetchImpl.calls.some((c) => c.url.includes('applink.map.kakao.com')), false);
+  assertClean(result);
+}
+
+{
+  const share = `[카카오맵] ${NOBLE.name}\nhttps://kko.to/${NOBLE.code}`;
+  const fetchImpl = mockFetch(routesFor(NOBLE));
+  const result = await resolveKakaoShare(share, { fetch: fetchImpl });
+  assert.equal(result.text, `${NOBLE.name} ${NOBLE.address}`);
+}
+
+{
+  const share = `[카카오맵] ${NOBLE.name} https://applink.map.kakao.com/place?id=${NOBLE.id}&t_src=share`;
+  const fetchImpl = mockFetch([routesFor(NOBLE)[1]]);
+  const result = await resolveKakaoShare(share, { fetch: fetchImpl });
+  assert.equal(result.resolved, true);
+  assert.equal(result.text, `${NOBLE.name} ${NOBLE.address}`);
+  assert.deepEqual(fetchImpl.calls.map((c) => c.url), [`https://place.map.kakao.com/${NOBLE.id}`]);
+  assertClean(result);
+}
+
+{
+  const share = `[카카오맵] ${CHEONGDAM.name} https://place.map.kakao.com/${CHEONGDAM.id}`;
+  const fetchImpl = mockFetch([routesFor(CHEONGDAM)[1]]);
+  const result = await resolveKakaoShare(share, { fetch: fetchImpl });
+  assert.equal(result.text, `${CHEONGDAM.name} ${CHEONGDAM.address}`);
+  assert.equal(fetchImpl.calls.length, 1);
+  assert.equal(fetchImpl.calls[0].method, 'GET');
+}
+
+{
+  const fetchImpl = mockFetch([
+    {
+      match: (u) => u.startsWith('https://kko.to/'),
+      handle: () => new Response('SECRET_405_BODY', { status: 405, headers: { 'set-cookie': 'session=sekrit' } }),
+    },
+  ]);
+  const result = await resolveKakaoShare(NOBLE.share, { fetch: fetchImpl });
+  assert.equal(result.resolved, false);
+  assert.equal(result.reason, 'http_405');
+  assert.equal(result.text, NOBLE.name);
+  assert.equal(fetchImpl.calls.length, 1);
+  assert.equal(fetchImpl.calls[0].method, 'GET');
+  assert.equal(fetchImpl.calls[0].redirect, 'manual');
+  assertClean(result);
+
+  const empty = await resolveKakaoShare('[카카오맵] https://kko.to/zzzz', { fetch: fetchImpl });
+  assert.equal(empty.text, '');
+  assert.equal(empty.reason, 'http_405');
+}
+
+{
+  const started = Date.now();
+  let placeCalls = 0;
+  const result = await within(800, () => resolveKakaoShare(NOBLE.share, {
+    fetch: (url) => {
+      if (String(url).includes('place.map.kakao.com')) placeCalls += 1;
+      return new Promise(() => {});
+    },
+    shortTimeoutMs: 40,
+    budgetMs: 5_000,
+    placeTimeoutMs: 40,
+  }));
+  assert.equal(result.reason, 'timeout');
+  assert.equal(result.resolved, false);
+  assert.equal(result.text, NOBLE.name);
+  assert.equal(placeCalls, 0);
+  assert.ok(Date.now() - started < 500, `elapsed ${Date.now() - started}`);
+}
+
+{
+  const started = Date.now();
+  const fetchImpl = mockFetch([
+    routesFor(NOBLE)[0],
+    { match: () => true, handle: () => new Promise(() => {}) },
+  ]);
+  const result = await within(800, () => resolveKakaoShare(NOBLE.share, {
+    fetch: fetchImpl,
+    budgetMs: 70,
+    shortTimeoutMs: 3_000,
+    placeTimeoutMs: 3_000,
+  }));
+  assert.equal(result.reason, 'timeout');
+  assert.equal(result.id, NOBLE.id);
+  assert.equal(result.text, NOBLE.name);
+  assert.equal(fetchImpl.calls.some((c) => c.url === `https://place.map.kakao.com/${NOBLE.id}`), true);
+  assert.ok(Date.now() - started < 500, `elapsed ${Date.now() - started}`);
+  assertClean(result);
+}
+
+{
+  const fetchImpl = mockFetch([
+    {
+      match: () => true,
+      handle: () => new Response('', { status: 302, headers: { location: 'https://example.com/not-a-place' } }),
+    },
+  ]);
+  const result = await resolveKakaoShare('[카카오맵] 어디선가 https://kko.to/notplace', { fetch: fetchImpl });
+  assert.equal(result.reason, 'no_place_id');
+  assert.equal(result.text, '어디선가');
+  assert.deepEqual(fetchImpl.calls.map((c) => c.url), ['https://kko.to/notplace']);
+  assert.equal(JSON.stringify(result).includes('example.com'), false);
+}
+
+{
+  const fetchImpl = mockFetch([
+    {
+      match: (u) => u === 'https://kko.to/bridge',
+      handle: () => new Response('', { status: 301, headers: { location: 'https://map.kakao.com/' } }),
+    },
+  ]);
+  const result = await resolveKakaoShare('[카카오맵] 집 https://kko.to/bridge', { fetch: fetchImpl });
+  assert.equal(result.reason, 'no_place_id');
+  assert.equal(result.text, '집');
+  assert.equal(fetchImpl.calls.length, 1);
+}
+
+{
+  const fetchImpl = mockFetch([
+    {
+      match: () => true,
+      handle: () => new Response('', {
+        status: 301,
+        headers: { location: 'https://applink.map.kakao.com/place?id=abc&t_src=share' },
+      }),
+    },
+  ]);
+  const result = await resolveKakaoShare(NOBLE.share, { fetch: fetchImpl });
+  assert.equal(result.reason, 'non_numeric_id');
+  assert.equal(result.text, NOBLE.name);
+  assert.equal(fetchImpl.calls.length, 1);
+}
+
+{
+  let calls = 0;
+  const result = await resolveKakaoShare(
+    `[카카오맵] ${NOBLE.name} https://applink.map.kakao.com/place?id=not-numeric`,
+    { fetch: () => { calls += 1; throw new Error('should not fetch'); } },
+  );
+  assert.equal(calls, 0);
+  assert.equal(result.reason, 'non_numeric_id');
+  assert.equal(result.text, NOBLE.name);
+}
+
+{
+  const fetchImpl = mockFetch([
+    routesFor(NOBLE)[0],
+    {
+      match: (u) => u.startsWith('https://place.map.kakao.com/'),
+      handle: () => new Response('SECRET_HTML_MARKER', { status: 404 }),
+    },
+  ]);
+  const result = await resolveKakaoShare(NOBLE.share, { fetch: fetchImpl });
+  assert.equal(result.reason, 'http_404');
+  assert.equal(result.id, NOBLE.id);
+  assert.equal(result.text, NOBLE.name);
+  assertClean(result);
+}
+
+{
+  const fetchImpl = mockFetch([
+    routesFor(NOBLE)[0],
+    {
+      match: () => true,
+      handle: () => new Response('SECRET_HTML_MARKER', {
+        status: 302,
+        headers: { location: 'https://evil.example/phish' },
+      }),
+    },
+  ]);
+  const result = await resolveKakaoShare(NOBLE.share, { fetch: fetchImpl });
+  assert.equal(result.reason, 'http_302');
+  assert.equal(result.text, NOBLE.name);
+  assert.equal(fetchImpl.calls.some((c) => c.url.includes('evil.example')), false);
+  assertClean(result);
+}
+
+{
+  const html = placeHtml(NOBLE, { address: KAKAO_BRIDGE_DESCRIPTION });
+  const result = await resolveKakaoShare(NOBLE.share, { fetch: mockFetch(routesFor(NOBLE, html)) });
+  assert.equal(result.reason, 'bridge_description');
+  assert.equal(result.resolved, false);
+  assert.equal(result.text, NOBLE.name);
+  assert.equal(result.address, undefined);
+  assert.equal(result.text.includes('좋은 곳'), false);
+}
+
+{
+  const spaced = KAKAO_BRIDGE_DESCRIPTION.replace('좋은 곳', '좋은  곳');
+  const html = placeHtml(NOBLE, { address: spaced });
+  const result = await resolveKakaoShare(NOBLE.share, { fetch: mockFetch(routesFor(NOBLE, html)) });
+  assert.equal(result.reason, 'bridge_description');
+}
+
+{
+  const noDesc = `<html><head><meta property="og:title" content="${NOBLE.name}"></head></html>`;
+  const result = await resolveKakaoShare(NOBLE.share, { fetch: mockFetch(routesFor(NOBLE, noDesc)) });
+  assert.equal(result.reason, 'missing_description');
+  assert.equal(result.text, NOBLE.name);
+}
+
+{
+  const result = await resolveKakaoShare(NOBLE.share, {
+    fetch: mockFetch(routesFor(NOBLE, `<html><head><meta property="og:description" content="${NOBLE.address}"></head></html>`)),
+  });
+  assert.equal(result.reason, 'missing_title');
+}
+
+{
+  const calls = [];
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    calls.push(u);
+    const code = u.split('/').pop();
+    const next = { a: 'b', b: 'c', c: 'd' }[code];
+    return new Response('', { status: 302, headers: { location: `https://kko.to/${next}` } });
+  };
+  const result = await resolveKakaoShare('[카카오맵] 장소 https://kko.to/a', { fetch: fetchImpl });
+  assert.deepEqual(calls, ['https://kko.to/a', 'https://kko.to/b', 'https://kko.to/c']);
+  assert.equal(result.reason, 'too_many_redirects');
+  assert.equal(result.text, '장소');
+}
+
+{
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    calls.push(u);
+    assert.equal(init.method, 'GET');
+    if (u === `https://place.map.kakao.com/${NOBLE.id}`) {
+      return new Response(placeHtml(NOBLE), { status: 200 });
+    }
+    const code = u.split('/').pop();
+    const next = {
+      a: 'https://kko.to/b',
+      b: 'https://kko.to/c',
+      c: `https://applink.map.kakao.com/place?id=${NOBLE.id}&t_src=share`,
+    }[code];
+    return new Response('', { status: 302, headers: { location: next } });
+  };
+  const result = await resolveKakaoShare(`[카카오맵] ${NOBLE.name} https://kko.to/a`, { fetch: fetchImpl });
+  assert.equal(result.resolved, true);
+  assert.equal(result.text, `${NOBLE.name} ${NOBLE.address}`);
+  assert.deepEqual(calls, [
+    'https://kko.to/a',
+    'https://kko.to/b',
+    'https://kko.to/c',
+    `https://place.map.kakao.com/${NOBLE.id}`,
+  ]);
+}
+
+{
+  const plain = '서울 강남구 영동대로 325';
+  let calls = 0;
+  const result = await resolveKakaoShare(plain, { fetch: () => { calls += 1; throw new Error('no'); } });
+  assert.equal(calls, 0);
+  assert.equal(result.kakao, false);
+  assert.equal(result.text, plain);
+}
+
+{
+  const naver = '[네이버 지도]\n청담이룸의원\n서울 강남구 삼성로 620\nhttps://naver.me/xAbCdEfGh';
+  let calls = 0;
+  const result = await resolveKakaoShare(naver, { fetch: () => { calls += 1; throw new Error('no'); } });
+  assert.equal(calls, 0);
+  assert.equal(result.kakao, false);
+  assert.equal(result.text, naver);
+}
+
+{
+  const named = '[카카오맵] 노블발렌티 대치점';
+  let calls = 0;
+  const result = await resolveKakaoShare(named, { fetch: () => { calls += 1; throw new Error('no'); } });
+  assert.equal(calls, 0);
+  assert.equal(result.kakao, false);
+  assert.equal(result.text, named);
+}
+
+{
+  const oldJson = 'https://place.map.kakao.com/main/v/863978973';
+  let calls = 0;
+  const result = await resolveKakaoShare(oldJson, { fetch: () => { calls += 1; throw new Error('no'); } });
+  assert.equal(calls, 0);
+  assert.equal(result.kakao, false);
+  assert.equal(result.text, oldJson);
+}
+
+{
+  const fetchImpl = mockFetch([
+    { match: () => true, handle: () => { throw new Error('network down SECRET'); } },
+  ]);
+  const result = await resolveKakaoShare(NOBLE.share, { fetch: fetchImpl });
+  assert.equal(result.reason, 'fetch_error');
+  assert.equal(result.text, NOBLE.name);
+  assert.equal(JSON.stringify(result).includes('SECRET'), false);
+  assert.equal(JSON.stringify(result).includes('network down'), false);
+}
+
+{
+  assert.equal(fallbackKakaoText('[카카오맵]   노블   발렌티\nhttps://kko.to/x'), '노블 발렌티');
+  assert.equal(fallbackKakaoText('[ 카카오맵 ] https://place.map.kakao.com/1'), '');
+  assert.equal(findKakaoTarget('서울시 강남구 테헤란로'), null);
+  assert.equal(findKakaoTarget('[네이버 지도] https://naver.me/abc') , null);
+  assert.equal(findKakaoTarget('kko.to/_7zylEDwb4')?.url, 'https://kko.to/_7zylEDwb4');
+  assert.equal(findKakaoTarget('(https://kko.to/uQJ6bS02P_).')?.url, 'https://kko.to/uQJ6bS02P_');
+}
+
+{
+  const far = placeHtml(NOBLE, { image: 'http://staticmap.kakao.com/og?m=999%2C999' });
+  const result = await resolveKakaoShare(NOBLE.share, { fetch: mockFetch(routesFor(NOBLE, far)) });
+  assert.equal(result.resolved, true);
+  assert.equal(result.text, `${NOBLE.name} ${NOBLE.address}`);
+  assert.equal(result.lon, undefined);
+  assert.equal(result.lat, undefined);
+}
+
+console.log('OK kakao-nav');

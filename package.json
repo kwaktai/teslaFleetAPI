@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "start": "node src/index.js",
-    "test": "node scripts/test-nav-routing.mjs && node scripts/test-nav-siri.mjs"
+    "test": "node scripts/test-nav-routing.mjs && node scripts/test-nav-siri.mjs && node scripts/test-kakao-nav.mjs"
   },
   "engines": {
     "node": ">=20"
