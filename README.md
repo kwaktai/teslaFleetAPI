@@ -438,6 +438,22 @@ curl -H "X-API-Key: <API_KEY>" https://<내도메인>/api/vehicles
 키를 바꾸려면 `.env` 의 `API_KEY` 에 새 값을 넣고 `docker-compose up -d --force-recreate` 하세요.
 (자동 생성된 키를 새로 만들려면 `data/api-key.txt` 를 지우고 재시작하면 됩니다.)
 
+## 시리 단축어 — 테슬라로 보내
+
+아이폰에서 복사한 주소를 Xp 내비게이션으로 보냅니다. 단축어 이름은 **테슬라로 보내** 입니다.
+
+1. **클립보드 가져오기** (Get Clipboard)
+2. **URL 내용 가져오기** (Get Contents of URL)
+   - 방법: `POST`
+   - URL: `https://t.kwakhome.com/bot/xp/nav`
+   - 헤더: `X-API-Key` = `<SIRI 키>`
+   - 요청 본문: 클립보드 텍스트
+3. **텍스트 말하기** (Speak Text) — 위 단계의 결과
+
+`<SIRI 키>` 는 서버 `.env` 의 `SIRI_API_KEY` 입니다. 이 키는 `/bot/xp/say`, `/bot/xp/summary`, `/bot/xp/nav` 만 허용하고, 그 외 경로는 403 입니다. 전체 `API_KEY` 로도 같은 주소를 호출할 수 있습니다.
+
+본문은 주소 그대로 보내면 됩니다. 비어 있으면 `복사된 주소가 없어요`, 성공하면 `Xp 내비에 “…” 보냈어요` 라고 답합니다. 차에 보내지 않고 확인할 때는 `?dry=1`, 주소창에서는 `GET /bot/xp/nav?q=주소` 도 됩니다.
+
 ## 보안 주의사항
 
 - `data/` 폴더(개인키, 토큰, API 키)는 절대 git에 커밋하거나 외부에 공유하지 마세요.

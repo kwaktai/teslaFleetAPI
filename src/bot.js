@@ -445,3 +445,69 @@ async function handleSay(req, res) {
 
 botRouter.post('/xp/say', express.text({ type: ['text/*'] }), handleSay);
 botRouter.get('/xp/say', handleSay);
+
+// 주소에는 '열'·'잠금' 같은 말이 섞이므로 /say 의 parseIntent 로 보내지 않습니다.
+// 같은 목적지가 이미 떠 있어도 생략하지 않고 항상 navigation_request 를 보냅니다.
+export function normalizeNavText(raw) {
+  return String(raw ?? '').trim().replace(/\s+/g, ' ').slice(0, 200);
+}
+
+export function buildNavPayload(address, now = Date.now()) {
+  return {
+    type: 'share_ext_content_raw',
+    locale: 'ko-KR',
+    timestamp_ms: String(now),
+    value: { 'android.intent.extra.TEXT': address },
+  };
+}
+
+export function navReplyText(address) {
+  return `Xp 내비에 “${address.slice(0, 30)}” 보냈어요`;
+}
+
+function navFailText(r) {
+  const why = String(r?.body?.response?.reason || r?.body?.error || '');
+  if (!r || r.timedOut || r.status === 0 || r.status === 408 || r.status === 504 || /asleep|offline|timeout|timed out|unavailable|wake/i.test(why)) {
+    return '차가 깨어나지 않았어요';
+  }
+  return '내비 전송에 실패했어요';
+}
+
+function readNavRaw(req) {
+  const fromBody = req.body && (req.body.q ?? (typeof req.body === 'string' ? req.body : ''));
+  return fromBody || req.query.q || '';
+}
+
+async function handleNav(req, res) {
+  const raw = readNavRaw(req);
+  const address = normalizeNavText(raw);
+  const dry = req.query.dry === '1';
+  const reply = (text, extra = {}) => {
+    logSiri({ q: String(raw ?? ''), address, dry, siri: !!req.siri, reply: text, ...extra, intent: 'nav' });
+    res.type('text/plain; charset=utf-8').send(text);
+  };
+  try {
+    if (!address) return reply('복사된 주소가 없어요');
+    if (!dry && rateLimited()) return reply('명령이 너무 잦아요. 잠시 뒤에 다시 해 주세요', { limited: true });
+    if (dry) {
+      return reply(`[dry] navigation_request ${JSON.stringify(buildNavPayload(address))}`, { command: 'navigation_request' });
+    }
+    const deadline = Date.now() + SAY_BUDGET_MS;
+    const awake = await ensureAwake(deadline);
+    if (!awake) return reply('차가 깨어나지 않았어요', { asleep: true });
+    const payload = buildNavPayload(address);
+    const { r, retried, asleep } = await sendWithRetry(awake.vin, 'navigation_request', payload, deadline);
+    if (asleep || (r?.timedOut && !ok(r))) return reply('차가 깨어나지 않았어요', { retried, asleep: true });
+    if (!ok(r)) {
+      const why = r?.body?.response?.reason || r?.body?.error || `HTTP ${r?.status}`;
+      return reply(navFailText(r), { status: r?.status, retried, why: String(why).slice(0, 120) });
+    }
+    return reply(navReplyText(address), { command: 'navigation_request', woke: awake.woke, retried });
+  } catch (e) {
+    const msg = e?.message === 'Xp 를 찾을 수 없어요' ? e.message : '문제가 생겼어요. 잠시 뒤에 다시 해 주세요';
+    return reply(msg, { error: String(e?.message || e).slice(0, 120) });
+  }
+}
+
+botRouter.post('/xp/nav', express.text({ type: ['text/*'] }), handleNav);
+botRouter.get('/xp/nav', handleNav);
