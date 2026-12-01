@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fleetFetch } from './tesla.js';
 import { sendCommand } from './commands.js';
+import { findKakaoTarget, fallbackKakaoText, resolveKakaoShare } from './kakaoNav.js';
 import { DEFAULT_ENDPOINTS, products as ownerProducts, vehicleData as ownerVehicleData, wakeUp as ownerWake } from './ownerApi.js';
 import { ownerAccessToken } from './ownerStore.js';
 
@@ -478,12 +479,55 @@ function readNavRaw(req) {
   return fromBody || req.query.q || '';
 }
 
+// siri-log 에는 해석된 이름·주소·id·실패 이유와 숫자 좌표만 남긴다.
+// HTML, 쿠키, 응답 헤더, 정적지도 URL, 키는 넣지 않는다.
+function kakaoLogFields(resolved) {
+  if (!resolved?.kakao) return {};
+  const out = {};
+  if (resolved.id && /^\d{1,20}$/.test(String(resolved.id))) out.kakaoId = String(resolved.id);
+  if (resolved.resolved) {
+    if (resolved.name) out.kakaoName = String(resolved.name).replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (resolved.address) out.kakaoAddress = String(resolved.address).replace(/\s+/g, ' ').trim().slice(0, 200);
+    if (Number.isFinite(resolved.lon) && Number.isFinite(resolved.lat)) {
+      out.kakaoLon = resolved.lon;
+      out.kakaoLat = resolved.lat;
+    }
+  }
+  if (!resolved.resolved && resolved.reason && /^[a-z0-9_]{1,40}$/.test(resolved.reason)) {
+    out.kakaoReason = resolved.reason;
+  }
+  return out;
+}
+
+// 카카오 해석은 차 깨우기 예산(SAY_BUDGET_MS)과 따로, 약 5초 안에서 끝낸다.
+// 실패해도 예외로 요청을 끊지 않는다.
+async function prepareNavText(raw) {
+  try {
+    const resolved = await resolveKakaoShare(raw);
+    return { address: normalizeNavText(resolved.text), kakao: kakaoLogFields(resolved) };
+  } catch {
+    let text = String(raw ?? '');
+    let kakao = {};
+    try {
+      if (findKakaoTarget(text)) {
+        text = fallbackKakaoText(text);
+        kakao = { kakaoReason: 'error' };
+      }
+    } catch {
+      kakao = { kakaoReason: 'error' };
+    }
+    return { address: normalizeNavText(text), kakao };
+  }
+}
+
 async function handleNav(req, res) {
   const raw = readNavRaw(req);
-  const address = normalizeNavText(raw);
   const dry = req.query.dry === '1';
+  const prepared = await prepareNavText(raw);
+  const address = prepared.address;
+  const kakao = prepared.kakao;
   const reply = (text, extra = {}) => {
-    logSiri({ q: String(raw ?? ''), address, dry, siri: !!req.siri, reply: text, ...extra, intent: 'nav' });
+    logSiri({ q: String(raw ?? ''), address, dry, siri: !!req.siri, reply: text, ...kakao, ...extra, intent: 'nav' });
     res.type('text/plain; charset=utf-8').send(text);
   };
   try {

@@ -17,6 +17,14 @@ process.env.TESLA_DOMAIN = 'example.test';
 const express = (await import('express')).default;
 const { ensureApiKey, requireApiKey } = await import('../src/auth.js');
 const { botRouter, normalizeNavText, buildNavPayload, navReplyText, parseIntent } = await import('../src/bot.js');
+const { kakaoNavRuntime } = await import('../src/kakaoNav.js');
+
+// 일반 주소·네이버 문구는 카카오 해석 요청을 하지 않아야 한다.
+let kakaoFetches = 0;
+kakaoNavRuntime.fetch = () => {
+  kakaoFetches += 1;
+  throw new Error('unexpected kakao network');
+};
 
 ensureApiKey();
 
@@ -186,6 +194,269 @@ const full = { 'X-API-Key': FULL_KEY };
   assert.equal(dry.command, 'navigation_request');
   assert.ok(log.some((e) => e.intent === 'lock'));
   assert.ok(nav.some((e) => e.reply === '복사된 주소가 없어요'));
+  assert.equal(kakaoFetches, 0);
+  assert.equal(dry.kakaoId, undefined);
+  assert.equal(dry.kakaoReason, undefined);
+}
+
+const NOBLE = {
+  share: '[카카오맵] 노블발렌티 대치점 https://kko.to/_7zylEDwb4',
+  code: '_7zylEDwb4',
+  id: '863978973',
+  name: '노블발렌티 대치점',
+  address: '서울 강남구 영동대로 325 S타워 지하1층',
+  lon: 127.06556320330435,
+  lat: 37.503307206862,
+};
+const CHEONGDAM = {
+  share: '[카카오맵] 청담이룸의원 https://kko.to/uQJ6bS02P_',
+  code: 'uQJ6bS02P_',
+  id: '2085053495',
+  name: '청담이룸의원',
+  address: '서울 강남구 삼성로 620 2층',
+  lon: 127.05262431791776,
+  lat: 37.514965471363915,
+};
+
+function placeHtml(place, address = place.address) {
+  return `<!doctype html><html><head>
+<meta property="og:title" content="${place.name}">
+<meta property="og:description" content="${address}">
+<meta name="twitter:image" content="http://staticmap.kakao.com/staticmap/og?type=place&amp;srs=wgs84&amp;service=placeweb&amp;m=${place.lon}%2C${place.lat}">
+</head><body><!-- SECRET_HTML_MARKER set-cookie: session=sekrit --></body></html>`;
+}
+
+function kakaoFetch(routes) {
+  const calls = [];
+  const fn = async (url, init = {}) => {
+    const u = String(url);
+    calls.push({ url: u, method: init.method, redirect: init.redirect, headers: init.headers || {} });
+    const route = routes.find((r) => r.match(u));
+    if (!route) throw new Error(`unexpected kakao url ${u}`);
+    return route.handle(u, init);
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+function sampleRoutes(place, address) {
+  return [
+    {
+      match: (u) => u === `https://kko.to/${place.code}`,
+      handle: () => new Response('SECRET_SHORT_BODY', {
+        status: 301,
+        headers: {
+          location: `https://applink.map.kakao.com/place?id=${place.id}&t_src=share&t_ch=copy_url&t_obj=place`,
+          'set-cookie': 'session=sekrit; HttpOnly',
+        },
+      }),
+    },
+    {
+      match: (u) => u === `https://place.map.kakao.com/${place.id}`,
+      handle: () => new Response(placeHtml(place, address), {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8', 'set-cookie': 'session=sekrit' },
+      }),
+    },
+  ];
+}
+
+function assertNoLeak(text) {
+  assert.equal(text.includes('SECRET_HTML_MARKER'), false, text.slice(0, 200));
+  assert.equal(text.includes('SECRET_SHORT_BODY'), false);
+  assert.equal(text.includes('set-cookie'), false);
+  assert.equal(text.includes('sekrit'), false);
+  assert.equal(text.includes('<meta'), false);
+  assert.equal(text.includes('staticmap'), false);
+  assert.equal(text.includes('t_src'), false);
+  assert.equal(text.includes('User-Agent'), false);
+  assert.equal(text.includes('navigation_gps_request'), false);
+}
+
+// dry=1 에서도 카카오 공유 문구를 풀어 기존 navigation_request 페이로드로 보여 준다. 차에는 안 보낸다.
+{
+  const fetchImpl = kakaoFetch(sampleRoutes(NOBLE));
+  kakaoNavRuntime.fetch = fetchImpl;
+  const res = await request({
+    method: 'POST',
+    path: '/bot/xp/nav?dry=1',
+    headers: { ...siri, 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(NOBLE.share) },
+    body: NOBLE.share,
+  });
+  assert.equal(res.status, 200);
+  const payload = parseDry(res.body);
+  const sent = `${NOBLE.name} ${NOBLE.address}`;
+  assert.equal(payload.type, 'share_ext_content_raw');
+  assert.equal(payload.locale, 'ko-KR');
+  assert.equal(payload.value['android.intent.extra.TEXT'], sent);
+  assert.equal('lat' in payload, false);
+  assert.equal('lon' in payload, false);
+  assert.equal(navReplyText(sent).includes(sent.slice(0, 30)), true);
+  assert.deepEqual(fetchImpl.calls.map((c) => c.url), [
+    `https://kko.to/${NOBLE.code}`,
+    `https://place.map.kakao.com/${NOBLE.id}`,
+  ]);
+  assert.equal(fetchImpl.calls[0].method, 'GET');
+  assert.equal(fetchImpl.calls[0].redirect, 'manual');
+  assert.equal(fetchImpl.calls[1].method, 'GET');
+  assertNoLeak(res.body);
+}
+
+{
+  const fetchImpl = kakaoFetch(sampleRoutes(CHEONGDAM));
+  kakaoNavRuntime.fetch = fetchImpl;
+  const res = await request({
+    method: 'GET',
+    path: `/bot/xp/nav?dry=1&q=${encodeURIComponent(CHEONGDAM.share)}`,
+    headers: siri,
+  });
+  assert.equal(res.status, 200);
+  const payload = parseDry(res.body);
+  assert.equal(payload.value['android.intent.extra.TEXT'], `${CHEONGDAM.name} ${CHEONGDAM.address}`);
+  assert.equal(payload.type, 'share_ext_content_raw');
+  assertNoLeak(res.body);
+}
+
+{
+  kakaoNavRuntime.fetch = kakaoFetch([
+    {
+      match: (u) => u.startsWith('https://kko.to/'),
+      handle: () => new Response('SECRET_405_BODY', { status: 405, headers: { 'set-cookie': 'session=sekrit' } }),
+    },
+  ]);
+  const res = await request({
+    method: 'POST',
+    path: '/bot/xp/nav?dry=1',
+    headers: { ...siri, 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(NOBLE.share) },
+    body: NOBLE.share,
+  });
+  assert.equal(res.status, 200);
+  const payload = parseDry(res.body);
+  assert.equal(payload.value['android.intent.extra.TEXT'], NOBLE.name);
+  assert.equal(payload.type, 'share_ext_content_raw');
+  assertNoLeak(res.body);
+
+  const onlyUrl = '[카카오맵] https://kko.to/zzzz';
+  const empty = await request({
+    method: 'POST',
+    path: '/bot/xp/nav?dry=1',
+    headers: { ...siri, 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(onlyUrl) },
+    body: onlyUrl,
+  });
+  assert.equal(empty.status, 200);
+  assert.equal(empty.body, '복사된 주소가 없어요');
+  assertNoLeak(empty.body);
+}
+
+{
+  kakaoNavRuntime.fetch = kakaoFetch([
+    {
+      match: (u) => u === 'https://kko.to/notplace',
+      handle: () => new Response('', { status: 302, headers: { location: 'https://example.com/not-a-place' } }),
+    },
+  ]);
+  const share = '[카카오맵] 어디선가 https://kko.to/notplace';
+  const res = await request({
+    method: 'POST',
+    path: '/bot/xp/nav?dry=1',
+    headers: { ...full, 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(share) },
+    body: share,
+  });
+  assert.equal(res.status, 200);
+  assert.equal(parseDry(res.body).value['android.intent.extra.TEXT'], '어디선가');
+  assert.deepEqual(kakaoNavRuntime.fetch.calls.map((c) => c.url), ['https://kko.to/notplace']);
+}
+
+{
+  const naver = '[네이버 지도]\n청담이룸의원\n서울 강남구 삼성로 620\nhttps://naver.me/xAbCdEfGh';
+  let calls = 0;
+  kakaoNavRuntime.fetch = () => {
+    calls += 1;
+    throw new Error('naver must not fetch');
+  };
+  const res = await request({
+    method: 'POST',
+    path: '/bot/xp/nav?dry=1',
+    headers: { ...siri, 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(naver) },
+    body: naver,
+  });
+  assert.equal(calls, 0);
+  assert.equal(res.status, 200);
+  const payload = parseDry(res.body);
+  assert.equal(payload.value['android.intent.extra.TEXT'], normalizeNavText(naver));
+  assert.equal(payload.value['android.intent.extra.TEXT'].includes('https://naver.me/xAbCdEfGh'), true);
+  assert.equal(payload.value['android.intent.extra.TEXT'].includes('[네이버 지도]'), true);
+}
+
+{
+  const fetchImpl = kakaoFetch(sampleRoutes(NOBLE, '서울 ' + '가'.repeat(250)));
+  kakaoNavRuntime.fetch = fetchImpl;
+  const res = await request({
+    method: 'POST',
+    path: '/bot/xp/nav?dry=1',
+    headers: { ...siri, 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(NOBLE.share) },
+    body: NOBLE.share,
+  });
+  const sent = parseDry(res.body).value['android.intent.extra.TEXT'];
+  assert.equal(sent.length, 200);
+  assert.equal(sent.startsWith(`${NOBLE.name} 서울`), true);
+}
+
+{
+  kakaoNavRuntime.fetch = async () => {
+    throw new Error('boom SECRET_KEY');
+  };
+  const res = await request({
+    method: 'POST',
+    path: '/bot/xp/nav?dry=1',
+    headers: { ...siri, 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(NOBLE.share) },
+    body: NOBLE.share,
+  });
+  assert.equal(res.status, 200);
+  assert.equal(parseDry(res.body).value['android.intent.extra.TEXT'], NOBLE.name);
+  assert.equal(res.body.includes('SECRET_KEY'), false);
+  assert.equal(res.body.includes('문제가 생겼어요'), false);
+}
+
+{
+  const log = fs.readFileSync(path.join(process.env.DATA_DIR, 'siri-log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  const noble = log.find((e) => e.kakaoId === NOBLE.id && e.kakaoName === NOBLE.name);
+  assert.ok(noble);
+  assert.equal(noble.kakaoAddress, NOBLE.address);
+  assert.equal(noble.kakaoLon, NOBLE.lon);
+  assert.equal(noble.kakaoLat, NOBLE.lat);
+  assert.equal(noble.dry, true);
+  assert.equal(noble.command, 'navigation_request');
+  assert.equal(noble.address, `${NOBLE.name} ${NOBLE.address}`);
+  assert.equal(noble.kakaoReason, undefined);
+  assertNoLeak(JSON.stringify(noble));
+
+  const failed = log.find((e) => e.kakaoReason === 'http_405' && e.address === NOBLE.name);
+  assert.ok(failed);
+  assert.equal(failed.kakaoName, undefined);
+  assert.equal(failed.kakaoAddress, undefined);
+  assertNoLeak(JSON.stringify(failed));
+
+  const empty = log.find((e) => e.q === '[카카오맵] https://kko.to/zzzz');
+  assert.ok(empty);
+  assert.equal(empty.reply, '복사된 주소가 없어요');
+  assert.equal(empty.kakaoReason, 'http_405');
+  assert.equal(empty.address, '');
+
+  const missed = log.find((e) => e.kakaoReason === 'no_place_id');
+  assert.ok(missed);
+  assert.equal(missed.address, '어디선가');
+  assert.equal(JSON.stringify(missed).includes('example.com'), false);
+
+  const naver = log.find((e) => String(e.q).includes('naver.me/xAbCdEfGh'));
+  assert.ok(naver);
+  assert.equal(naver.kakaoId, undefined);
+  assert.equal(naver.kakaoReason, undefined);
+  assert.equal(naver.address.includes('https://naver.me/xAbCdEfGh'), true);
+
+  const boom = log.find((e) => e.kakaoReason === 'fetch_error' && e.address === NOBLE.name);
+  assert.ok(boom);
+  assert.equal(JSON.stringify(boom).includes('SECRET_KEY'), false);
 }
 
 await new Promise((resolve) => server.close(resolve));
