@@ -17,7 +17,8 @@ process.env.TESLA_DOMAIN = 'example.test';
 const express = (await import('express')).default;
 const { ensureApiKey, requireApiKey } = await import('../src/auth.js');
 const { botRouter, normalizeNavText, buildNavPayload, navReplyText, parseIntent } = await import('../src/bot.js');
-const { kakaoNavRuntime } = await import('../src/kakaoNav.js');
+const { kakaoNavRuntime, kakaoKeywordSearchUrl } = await import('../src/kakaoNav.js');
+delete process.env.KAKAO_REST_API_KEY;
 
 // 일반 주소·네이버 문구는 카카오 해석 요청을 하지 않아야 한다.
 let kakaoFetches = 0;
@@ -60,7 +61,7 @@ const server = http.createServer(app);
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const { port } = server.address();
 
-function request({ method = 'GET', path: reqPath, headers = {}, body = null }) {
+function request({ method = 'GET', path: reqPath, headers = {}, body = null, timeout = 5000 }) {
   return new Promise((resolve, reject) => {
     const req = http.request(
       { hostname: '127.0.0.1', port, method, path: reqPath, headers },
@@ -76,7 +77,7 @@ function request({ method = 'GET', path: reqPath, headers = {}, body = null }) {
         });
       }
     );
-    req.setTimeout(5000, () => req.destroy(new Error(`timeout ${method} ${reqPath}`)));
+    req.setTimeout(timeout, () => req.destroy(new Error(`timeout ${method} ${reqPath}`)));
     req.on('error', reject);
     if (body != null) req.write(body);
     req.end();
@@ -418,6 +419,156 @@ function assertNoLeak(text) {
   assert.equal(res.body.includes('문제가 생겼어요'), false);
 }
 
+const KAMAGOL = {
+  keyword: '송추카마골 포천송우점',
+  id: '25046713',
+  name: '송추가마골 포천송우점',
+  address: '경기 포천시 소흘읍 송우로 93 2층',
+  road: '경기 포천시 소흘읍 송우로 93',
+  lon: 127.13888894,
+  lat: 37.83040578,
+};
+
+function keywordSearchBody() {
+  return JSON.stringify({
+    place: [
+      {
+        confirmid: KAMAGOL.id,
+        name: KAMAGOL.name,
+        new_address: KAMAGOL.road,
+        address: '경기 포천시 소흘읍 송우리 728-3',
+        lon: KAMAGOL.lon,
+        lat: KAMAGOL.lat,
+        tel: 'SECRET_TEL',
+        img: 'SECRET_IMG',
+      },
+      {
+        confirmid: '618375990',
+        name: '주차장',
+        new_address: KAMAGOL.road,
+        tel: 'SECRET_TEL',
+      },
+    ],
+  });
+}
+
+{
+  const fetchImpl = kakaoFetch([
+    {
+      match: (u) => u === kakaoKeywordSearchUrl(KAMAGOL.keyword),
+      handle: () => new Response(keywordSearchBody(), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'set-cookie': 'session=sekrit' },
+      }),
+    },
+    {
+      match: (u) => u === `https://place.map.kakao.com/${KAMAGOL.id}`,
+      handle: () => new Response(placeHtml(KAMAGOL), {
+        status: 200,
+        headers: { 'set-cookie': 'session=sekrit' },
+      }),
+    },
+  ]);
+  kakaoNavRuntime.fetch = fetchImpl;
+  const res = await request({
+    method: 'POST',
+    path: '/bot/xp/nav?dry=1',
+    headers: { ...siri, 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(KAMAGOL.keyword) },
+    body: KAMAGOL.keyword,
+  });
+  assert.equal(res.status, 200);
+  const payload = parseDry(res.body);
+  const sent = `${KAMAGOL.name} ${KAMAGOL.address}`;
+  assert.equal(payload.type, 'share_ext_content_raw');
+  assert.equal(payload.locale, 'ko-KR');
+  assert.match(payload.timestamp_ms, /^\d+$/);
+  assert.deepEqual(payload.value, { 'android.intent.extra.TEXT': sent });
+  assert.equal('lat' in payload, false);
+  assert.equal('lon' in payload, false);
+  assert.deepEqual(Object.keys(payload).sort(), ['locale', 'timestamp_ms', 'type', 'value']);
+  assert.deepEqual(fetchImpl.calls.map((c) => c.url), [
+    kakaoKeywordSearchUrl(KAMAGOL.keyword),
+    `https://place.map.kakao.com/${KAMAGOL.id}`,
+  ]);
+  assert.equal(fetchImpl.calls[0].method, 'GET');
+  assert.equal(fetchImpl.calls[0].redirect, 'manual');
+  assert.equal(fetchImpl.calls[0].headers.Authorization, undefined);
+  assertNoLeak(res.body);
+  assert.equal(res.body.includes('SECRET_TEL'), false);
+  assert.equal(res.body.includes('SECRET_IMG'), false);
+}
+
+{
+  kakaoNavRuntime.fetch = kakaoFetch([
+    {
+      match: (u) => u === kakaoKeywordSearchUrl('없는장소이름'),
+      handle: () => new Response(JSON.stringify({ place: [], tel: 'SECRET_TEL' }), {
+        status: 200,
+        headers: { 'set-cookie': 'session=sekrit' },
+      }),
+    },
+  ]);
+  const res = await request({
+    method: 'GET',
+    path: `/bot/xp/nav?dry=1&q=${encodeURIComponent('없는장소이름')}`,
+    headers: siri,
+  });
+  assert.equal(res.status, 200);
+  const payload = parseDry(res.body);
+  assert.equal(payload.type, 'share_ext_content_raw');
+  assert.equal(payload.value['android.intent.extra.TEXT'], '없는장소이름');
+  assert.deepEqual(kakaoNavRuntime.fetch.calls.map((c) => c.url), [kakaoKeywordSearchUrl('없는장소이름')]);
+  assertNoLeak(res.body);
+  assert.equal(res.body.includes('SECRET_TEL'), false);
+}
+
+{
+  kakaoNavRuntime.fetch = () => new Promise(() => {});
+  const started = Date.now();
+  const res = await request({
+    method: 'POST',
+    path: '/bot/xp/nav?dry=1',
+    headers: { ...siri, 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength('느린장소이름') },
+    body: '느린장소이름',
+    timeout: 8000,
+  });
+  assert.equal(res.status, 200);
+  assert.equal(parseDry(res.body).value['android.intent.extra.TEXT'], '느린장소이름');
+  assert.equal(res.body.includes('문제가 생겼어요'), false);
+  assert.ok(Date.now() - started < 7_000, `elapsed ${Date.now() - started}`);
+}
+
+{
+  let calls = 0;
+  kakaoNavRuntime.fetch = () => {
+    calls += 1;
+    throw new Error('address must not fetch SECRET_TEL');
+  };
+  const address = '서울시 강남구 테헤란로 152';
+  const naver = '[네이버 지도]\n청담이룸의원\n서울 강남구 삼성로 620\nhttps://naver.me/xAbCdEfGh';
+  for (const body of [address, naver]) {
+    const res = await request({
+      method: 'POST',
+      path: '/bot/xp/nav?dry=1',
+      headers: { ...siri, 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(body) },
+      body,
+    });
+    assert.equal(res.status, 200);
+    assert.equal(parseDry(res.body).value['android.intent.extra.TEXT'], normalizeNavText(body));
+    assert.equal(parseDry(res.body).type, 'share_ext_content_raw');
+  }
+  const shareRes = await request({
+    method: 'POST',
+    path: '/bot/xp/nav?dry=1',
+    headers: { ...siri, 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(NOBLE.share) },
+    body: NOBLE.share,
+  });
+  assert.equal(shareRes.status, 200);
+  assert.equal(parseDry(shareRes.body).value['android.intent.extra.TEXT'], NOBLE.name);
+  assert.equal(calls, 1);
+  assert.equal(shareRes.body.includes('SECRET_TEL'), false);
+}
+
 {
   const log = fs.readFileSync(path.join(process.env.DATA_DIR, 'siri-log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
   const noble = log.find((e) => e.kakaoId === NOBLE.id && e.kakaoName === NOBLE.name);
@@ -457,6 +608,33 @@ function assertNoLeak(text) {
   const boom = log.find((e) => e.kakaoReason === 'fetch_error' && e.address === NOBLE.name);
   assert.ok(boom);
   assert.equal(JSON.stringify(boom).includes('SECRET_KEY'), false);
+
+  const kw = log.find((e) => e.q === KAMAGOL.keyword && e.kakaoId === KAMAGOL.id);
+  assert.ok(kw);
+  assert.equal(kw.kakaoName, KAMAGOL.name);
+  assert.equal(kw.kakaoAddress, KAMAGOL.address);
+  assert.equal(kw.address, `${KAMAGOL.name} ${KAMAGOL.address}`);
+  assert.equal(kw.dry, true);
+  assert.equal(kw.command, 'navigation_request');
+  assert.equal(kw.intent, 'nav');
+  assert.equal(kw.kakaoReason, undefined);
+  assertNoLeak(JSON.stringify(kw));
+  assert.equal(JSON.stringify(kw).includes('SECRET_TEL'), false);
+  assert.equal(JSON.stringify(kw).includes('SECRET_IMG'), false);
+
+  const missedKw = log.find((e) => e.q === '없는장소이름' && e.kakaoReason === 'no_result');
+  assert.ok(missedKw);
+  assert.equal(missedKw.address, '없는장소이름');
+  assert.equal(missedKw.kakaoName, undefined);
+  assert.equal(missedKw.kakaoAddress, undefined);
+  assert.equal(missedKw.kakaoId, undefined);
+  assertNoLeak(JSON.stringify(missedKw));
+
+  const slow = log.find((e) => e.q === '느린장소이름' && e.kakaoReason === 'timeout');
+  assert.ok(slow);
+  assert.equal(slow.address, '느린장소이름');
+  assert.equal(slow.kakaoName, undefined);
+  assert.equal(JSON.stringify(slow).includes('SECRET'), false);
 }
 
 await new Promise((resolve) => server.close(resolve));

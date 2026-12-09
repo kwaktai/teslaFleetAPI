@@ -5,8 +5,10 @@ import fs from 'node:fs';
 const {
   KAKAO_SHORT_TIMEOUT_MS,
   KAKAO_PLACE_TIMEOUT_MS,
+  KAKAO_SEARCH_TIMEOUT_MS,
   KAKAO_RESOLVE_BUDGET_MS,
   KAKAO_MAX_REDIRECTS,
+  PLACE_KEYWORD_MAX_LEN,
   KAKAO_BRIDGE_DESCRIPTION,
   kakaoNavRuntime,
   extractPlaceId,
@@ -15,7 +17,14 @@ const {
   parsePlaceHtml,
   parseCoords,
   resolveKakaoShare,
+  looksLikeAddress,
+  isPlaceKeyword,
+  kakaoKeywordSearchUrl,
+  kakaoOfficialKeywordUrl,
+  resolvePlaceKeyword,
 } = await import('../src/kakaoNav.js');
+
+delete process.env.KAKAO_REST_API_KEY;
 
 kakaoNavRuntime.fetch = () => {
   throw new Error('global fetch blocked');
@@ -23,8 +32,11 @@ kakaoNavRuntime.fetch = () => {
 
 assert.equal(KAKAO_SHORT_TIMEOUT_MS, 3_000);
 assert.equal(KAKAO_PLACE_TIMEOUT_MS, 3_000);
+assert.equal(KAKAO_SEARCH_TIMEOUT_MS, 3_000);
 assert.equal(KAKAO_RESOLVE_BUDGET_MS, 5_000);
 assert.equal(KAKAO_MAX_REDIRECTS, 3);
+assert.equal(PLACE_KEYWORD_MAX_LEN, 40);
+assert.ok(KAKAO_SEARCH_TIMEOUT_MS <= KAKAO_RESOLVE_BUDGET_MS);
 assert.ok(KAKAO_RESOLVE_BUDGET_MS < 25_000);
 
 const botSrc = fs.readFileSync(new URL('../src/bot.js', import.meta.url), 'utf8');
@@ -487,6 +499,336 @@ for (const place of [NOBLE, CHEONGDAM]) {
   assert.equal(result.text, `${NOBLE.name} ${NOBLE.address}`);
   assert.equal(result.lon, undefined);
   assert.equal(result.lat, undefined);
+}
+
+const KAMAGOL = {
+  keyword: '송추카마골 포천송우점',
+  id: '25046713',
+  name: '송추가마골 포천송우점',
+  address: '경기 포천시 소흘읍 송우로 93 2층',
+  road: '경기 포천시 소흘읍 송우로 93',
+  lon: 127.13888894,
+  lat: 37.83040578,
+};
+const FAKE_REST_KEY = '0123456789abcdef';
+
+function searchJson(place, { road = place.road, name = place.name, id = place.id, jibun = '경기 포천시 소흘읍 송우리 728-3' } = {}) {
+  return JSON.stringify({
+    place: [
+      {
+        confirmid: id,
+        name,
+        new_address: road,
+        address: jibun,
+        lon: place.lon,
+        lat: place.lat,
+        tel: 'SECRET_TEL',
+        img: 'SECRET_IMG',
+      },
+      {
+        confirmid: '618375990',
+        name: '송추가마골 포천송우점 주차장',
+        new_address: road,
+        address: '주차장주소',
+        tel: 'SECRET_TEL',
+      },
+    ],
+  });
+}
+
+function assertNoKeywordSecret(result) {
+  const dumped = JSON.stringify(result);
+  for (const secret of ['SECRET_TEL', 'SECRET_IMG', 'SECRET_HTML_MARKER', 'sekrit', 'set-cookie', FAKE_REST_KEY, 'KakaoAK', '주차장']) {
+    assert.equal(dumped.includes(secret), false, secret);
+  }
+}
+
+assert.equal(isPlaceKeyword(KAMAGOL.keyword), true);
+assert.equal(looksLikeAddress(KAMAGOL.keyword), false);
+assert.equal(isPlaceKeyword('스타벅스 강남점'), true);
+assert.equal(isPlaceKeyword('서울역'), true);
+assert.equal(isPlaceKeyword('강남구청'), true);
+assert.equal(isPlaceKeyword('포천시외버스터미널'), true);
+assert.equal(isPlaceKeyword('서울시 스타벅스'), true);
+assert.equal(isPlaceKeyword('가'.repeat(PLACE_KEYWORD_MAX_LEN)), true);
+assert.equal(isPlaceKeyword('가'.repeat(PLACE_KEYWORD_MAX_LEN + 1)), false);
+assert.equal(isPlaceKeyword('가'.repeat(250)), false);
+assert.equal(isPlaceKeyword(''), false);
+assert.equal(isPlaceKeyword('  '), false);
+assert.equal(isPlaceKeyword('a'), false);
+assert.equal(isPlaceKeyword('12345'), false);
+assert.equal(isPlaceKeyword('Starbucks Gangnam'), false);
+assert.equal(looksLikeAddress('서울시 강남구 테헤란로'), true);
+assert.equal(isPlaceKeyword('서울시 강남구 테헤란로'), false);
+assert.equal(looksLikeAddress('서울시 강남구 테헤란로 152'), true);
+assert.equal(looksLikeAddress('서울 강남구 영동대로 325'), true);
+assert.equal(isPlaceKeyword('서울 강남구 영동대로 325'), false);
+assert.equal(looksLikeAddress('테헤란로 152'), true);
+assert.equal(looksLikeAddress('문을 잠가 주세요 그리고 트렁크 열어 서울시 잠금동 12'), true);
+assert.equal(isPlaceKeyword('문을 잠가 주세요 그리고 트렁크 열어 서울시 잠금동 12'), false);
+assert.equal(looksLikeAddress('역삼동 123-4'), true);
+assert.equal(looksLikeAddress('종로1가 50'), true);
+assert.equal(looksLikeAddress('경기도 포천시'), true);
+assert.equal(looksLikeAddress('해운대구'), true);
+assert.equal(isPlaceKeyword('해운대구'), false);
+assert.equal(looksLikeAddress('서울시 12'), true);
+assert.equal(isPlaceKeyword('[네이버 지도]\n청담이룸의원\n서울 강남구 삼성로 620\nhttps://naver.me/xAbCdEfGh'), false);
+assert.equal(isPlaceKeyword(NOBLE.share), false);
+assert.equal(isPlaceKeyword('kko.to/_7zylEDwb4'), false);
+assert.equal(isPlaceKeyword('https://map.kakao.com/'), false);
+
+{
+  const kw = KAMAGOL.keyword;
+  let calls = 0;
+  const share = await resolveKakaoShare(kw, { fetch: () => { calls += 1; throw new Error('no'); } });
+  assert.equal(calls, 0);
+  assert.equal(share.kakao, false);
+  assert.equal(share.text, kw);
+}
+
+for (const plain of [
+  '서울시 강남구 테헤란로',
+  '서울 강남구 영동대로 325',
+  '문을 잠가 주세요 그리고 트렁크 열어 서울시 잠금동 12',
+  '[네이버 지도]\n청담이룸의원\n서울 강남구 삼성로 620\nhttps://naver.me/xAbCdEfGh',
+  NOBLE.share,
+  '가'.repeat(250),
+]) {
+  let calls = 0;
+  const result = await resolvePlaceKeyword(plain, { fetch: () => { calls += 1; throw new Error('no'); } });
+  assert.equal(calls, 0, plain);
+  assert.equal(result.keyword, false);
+  assert.equal(result.kakao, false);
+  assert.equal(result.text, plain);
+}
+
+{
+  const fetchImpl = mockFetch([
+    {
+      match: (u) => u === kakaoKeywordSearchUrl(KAMAGOL.keyword),
+      handle: () => new Response(searchJson(KAMAGOL), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'set-cookie': 'session=sekrit' },
+      }),
+    },
+    {
+      match: (u) => u === `https://place.map.kakao.com/${KAMAGOL.id}`,
+      handle: () => new Response(placeHtml(KAMAGOL), {
+        status: 200,
+        headers: { 'content-type': 'text/html', 'set-cookie': 'session=sekrit' },
+      }),
+    },
+  ]);
+  const result = await resolvePlaceKeyword(`  ${KAMAGOL.keyword}\n`, { fetch: fetchImpl });
+  assert.equal(result.keyword, true);
+  assert.equal(result.resolved, true);
+  assert.equal(result.text, `${KAMAGOL.name} ${KAMAGOL.address}`);
+  assert.equal(result.id, KAMAGOL.id);
+  assert.equal(result.name, KAMAGOL.name);
+  assert.equal(result.address, KAMAGOL.address);
+  assert.equal(result.lon, KAMAGOL.lon);
+  assert.equal(result.lat, KAMAGOL.lat);
+  assert.equal(result.text.includes(KAMAGOL.road) && result.address !== KAMAGOL.road, true);
+  assert.deepEqual(fetchImpl.calls.map((c) => c.url), [
+    kakaoKeywordSearchUrl(KAMAGOL.keyword),
+    `https://place.map.kakao.com/${KAMAGOL.id}`,
+  ]);
+  assert.equal(fetchImpl.calls[0].redirect, 'manual');
+  assert.equal(fetchImpl.calls[1].redirect, 'manual');
+  for (const call of fetchImpl.calls) assertBrowserGet(call);
+  assert.equal(fetchImpl.calls.some((c) => c.url.includes('618375990')), false);
+  assert.equal(fetchImpl.calls.some((c) => c.url.includes('dapi.kakao.com')), false);
+  assertNoKeywordSecret(result);
+  assertClean(result);
+}
+
+{
+  const raw = '  없는장소이름  ';
+  const fetchImpl = mockFetch([
+    {
+      match: (u) => u === kakaoKeywordSearchUrl('없는장소이름'),
+      handle: () => new Response(JSON.stringify({ place: [], tel: 'SECRET_TEL' }), {
+        status: 200,
+        headers: { 'set-cookie': 'session=sekrit' },
+      }),
+    },
+  ]);
+  const result = await resolvePlaceKeyword(raw, { fetch: fetchImpl });
+  assert.equal(result.resolved, false);
+  assert.equal(result.reason, 'no_result');
+  assert.equal(result.text, raw);
+  assert.equal(result.id, undefined);
+  assert.deepEqual(fetchImpl.calls.map((c) => c.url), [kakaoKeywordSearchUrl('없는장소이름')]);
+  assertNoKeywordSecret(result);
+}
+
+{
+  const started = Date.now();
+  let calls = 0;
+  const result = await within(800, () => resolvePlaceKeyword(KAMAGOL.keyword, {
+    fetch: () => {
+      calls += 1;
+      return new Promise(() => {});
+    },
+    searchTimeoutMs: 40,
+    placeTimeoutMs: 40,
+    budgetMs: 5_000,
+  }));
+  assert.equal(result.reason, 'timeout');
+  assert.equal(result.resolved, false);
+  assert.equal(result.keyword, true);
+  assert.equal(result.text, KAMAGOL.keyword);
+  assert.equal(calls, 1);
+  assert.ok(Date.now() - started < 500, `elapsed ${Date.now() - started}`);
+  assertNoKeywordSecret(result);
+}
+
+{
+  const fetchImpl = mockFetch([
+    {
+      match: (u) => u === kakaoKeywordSearchUrl(KAMAGOL.keyword),
+      handle: () => new Response(searchJson(KAMAGOL), { status: 200 }),
+    },
+    {
+      match: () => true,
+      handle: () => new Response('SECRET_HTML_MARKER', { status: 404, headers: { 'set-cookie': 'session=sekrit' } }),
+    },
+  ]);
+  const result = await resolvePlaceKeyword(KAMAGOL.keyword, { fetch: fetchImpl });
+  assert.equal(result.resolved, true);
+  assert.equal(result.text, `${KAMAGOL.name} ${KAMAGOL.road}`);
+  assert.equal(result.address, KAMAGOL.road);
+  assert.equal(result.id, KAMAGOL.id);
+  assertNoKeywordSecret(result);
+}
+
+{
+  const started = Date.now();
+  const fetchImpl = mockFetch([
+    {
+      match: (u) => u === kakaoKeywordSearchUrl(KAMAGOL.keyword),
+      handle: () => new Response(searchJson(KAMAGOL, { road: '', jibun: '' }), { status: 200 }),
+    },
+    { match: () => true, handle: () => new Promise(() => {}) },
+  ]);
+  const result = await within(800, () => resolvePlaceKeyword(KAMAGOL.keyword, {
+    fetch: fetchImpl,
+    budgetMs: 5_000,
+    searchTimeoutMs: 3_000,
+    placeTimeoutMs: 40,
+  }));
+  assert.equal(result.resolved, false);
+  assert.equal(result.reason, 'timeout');
+  assert.equal(result.text, KAMAGOL.keyword);
+  assert.equal(result.id, KAMAGOL.id);
+  assert.equal(result.name, undefined);
+  assert.ok(Date.now() - started < 500, `elapsed ${Date.now() - started}`);
+  assertNoKeywordSecret(result);
+}
+
+{
+  const fetchImpl = mockFetch([
+    {
+      match: (u) => u === kakaoKeywordSearchUrl('깨진응답'),
+      handle: () => new Response('<html>SECRET_HTML_MARKER</html>', { status: 200 }),
+    },
+  ]);
+  const result = await resolvePlaceKeyword('깨진응답', { fetch: fetchImpl });
+  assert.equal(result.reason, 'bad_json');
+  assert.equal(result.text, '깨진응답');
+  assertNoKeywordSecret(result);
+}
+
+{
+  const fetchImpl = mockFetch([
+    {
+      match: (u) => u === kakaoOfficialKeywordUrl(KAMAGOL.keyword),
+      handle: (_u, init) => {
+        assert.equal(init.headers.Authorization, `KakaoAK ${FAKE_REST_KEY}`);
+        assert.equal(init.method, 'GET');
+        return new Response(JSON.stringify({
+          documents: [{
+            id: KAMAGOL.id,
+            place_name: KAMAGOL.name,
+            road_address_name: KAMAGOL.road,
+            address_name: '지번',
+            x: String(KAMAGOL.lon),
+            y: String(KAMAGOL.lat),
+            phone: 'SECRET_TEL',
+          }, {
+            id: '618375990',
+            place_name: '주차장',
+            road_address_name: KAMAGOL.road,
+          }],
+        }), { status: 200, headers: { 'set-cookie': 'sekrit' } });
+      },
+    },
+    {
+      match: (u) => u === `https://place.map.kakao.com/${KAMAGOL.id}`,
+      handle: () => new Response(placeHtml(KAMAGOL), { status: 200 }),
+    },
+  ]);
+  const result = await resolvePlaceKeyword(KAMAGOL.keyword, { fetch: fetchImpl, apiKey: FAKE_REST_KEY });
+  assert.equal(result.text, `${KAMAGOL.name} ${KAMAGOL.address}`);
+  assert.equal(result.id, KAMAGOL.id);
+  assert.equal(fetchImpl.calls.some((c) => c.url.includes('search.map.kakao.com')), false);
+  assert.equal(fetchImpl.calls.some((c) => c.url.includes(FAKE_REST_KEY)), false);
+  assertNoKeywordSecret(result);
+}
+
+{
+  process.env.KAKAO_REST_API_KEY = FAKE_REST_KEY;
+  try {
+    const fetchImpl = mockFetch([
+      {
+        match: (u) => u === kakaoKeywordSearchUrl(KAMAGOL.keyword),
+        handle: () => new Response(searchJson(KAMAGOL), { status: 200 }),
+      },
+      {
+        match: (u) => u === `https://place.map.kakao.com/${KAMAGOL.id}`,
+        handle: () => new Response(placeHtml(KAMAGOL), { status: 200 }),
+      },
+    ]);
+    const result = await resolvePlaceKeyword(KAMAGOL.keyword, { fetch: fetchImpl, apiKey: '' });
+    assert.equal(result.resolved, true);
+    assert.equal(fetchImpl.calls[0].url, kakaoKeywordSearchUrl(KAMAGOL.keyword));
+    assert.equal(fetchImpl.calls[0].headers.Authorization, undefined);
+    assert.equal(JSON.stringify(result).includes(FAKE_REST_KEY), false);
+  } finally {
+    delete process.env.KAKAO_REST_API_KEY;
+  }
+}
+
+{
+  process.env.KAKAO_REST_API_KEY = FAKE_REST_KEY;
+  try {
+    const fetchImpl = mockFetch([
+      {
+        match: (u) => u.startsWith('https://dapi.kakao.com/'),
+        handle: () => new Response('SECRET_TEL', { status: 401, headers: { 'set-cookie': 'sekrit' } }),
+      },
+      {
+        match: (u) => u === kakaoKeywordSearchUrl(KAMAGOL.keyword),
+        handle: () => new Response(searchJson(KAMAGOL), { status: 200 }),
+      },
+      {
+        match: (u) => u === `https://place.map.kakao.com/${KAMAGOL.id}`,
+        handle: () => new Response(placeHtml(KAMAGOL), { status: 200 }),
+      },
+    ]);
+    const result = await resolvePlaceKeyword(KAMAGOL.keyword, { fetch: fetchImpl });
+    assert.equal(result.resolved, true);
+    assert.equal(result.text, `${KAMAGOL.name} ${KAMAGOL.address}`);
+    assert.deepEqual(fetchImpl.calls.map((c) => c.url), [
+      kakaoOfficialKeywordUrl(KAMAGOL.keyword),
+      kakaoKeywordSearchUrl(KAMAGOL.keyword),
+      `https://place.map.kakao.com/${KAMAGOL.id}`,
+    ]);
+    assert.equal(fetchImpl.calls[0].headers.Authorization, `KakaoAK ${FAKE_REST_KEY}`);
+    assertNoKeywordSecret(result);
+  } finally {
+    delete process.env.KAKAO_REST_API_KEY;
+  }
 }
 
 console.log('OK kakao-nav');

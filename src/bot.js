@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fleetFetch } from './tesla.js';
 import { sendCommand } from './commands.js';
-import { findKakaoTarget, fallbackKakaoText, resolveKakaoShare } from './kakaoNav.js';
+import { findKakaoTarget, fallbackKakaoText, resolveKakaoShare, resolvePlaceKeyword, isPlaceKeyword } from './kakaoNav.js';
 import { DEFAULT_ENDPOINTS, products as ownerProducts, vehicleData as ownerVehicleData, wakeUp as ownerWake } from './ownerApi.js';
 import { ownerAccessToken } from './ownerStore.js';
 
@@ -499,18 +499,27 @@ function kakaoLogFields(resolved) {
   return out;
 }
 
-// 카카오 해석은 차 깨우기 예산(SAY_BUDGET_MS)과 따로, 약 5초 안에서 끝낸다.
-// 실패해도 예외로 요청을 끊지 않는다.
+// 카카오 공유 문구·장소 이름 해석은 차 깨우기 예산(SAY_BUDGET_MS)과 따로, 약 5초 안에서 끝낸다.
+// 실패해도 예외로 요청을 끊지 않고, 장소 검색이 안 되면 원문을 그대로 보낸다.
 async function prepareNavText(raw) {
   try {
-    const resolved = await resolveKakaoShare(raw);
-    return { address: normalizeNavText(resolved.text), kakao: kakaoLogFields(resolved) };
+    const share = await resolveKakaoShare(raw);
+    if (share.kakao) {
+      return { address: normalizeNavText(share.text), kakao: kakaoLogFields(share) };
+    }
+    const place = await resolvePlaceKeyword(raw);
+    if (place.keyword) {
+      return { address: normalizeNavText(place.text), kakao: kakaoLogFields(place) };
+    }
+    return { address: normalizeNavText(share.text), kakao: {} };
   } catch {
     let text = String(raw ?? '');
     let kakao = {};
     try {
       if (findKakaoTarget(text)) {
         text = fallbackKakaoText(text);
+        kakao = { kakaoReason: 'error' };
+      } else if (isPlaceKeyword(text)) {
         kakao = { kakaoReason: 'error' };
       }
     } catch {
