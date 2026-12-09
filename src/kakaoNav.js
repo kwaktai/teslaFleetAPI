@@ -962,7 +962,10 @@ export async function resolveAddressQuery(raw, options = {}) {
         const applied = applyParsed(parseOfficialAddress(official.text));
         if (applied.hit) hit = applied.hit;
         else lastReason = applied.reason;
-      } else lastReason = official.reason || 'fetch_error';
+      } else {
+        // 401/403 은 키 비활성(NotAuthorizedError) 포함. 본문은 읽지 않고 http_401/http_403 만 남긴 뒤 공개 검색으로 간다.
+        lastReason = official.reason || 'fetch_error';
+      }
     }
     if (!hit && timeLeft(deadline) > 0) {
       const found = await fetchOkText(fetchImpl, kakaoKeywordSearchUrl(query), {

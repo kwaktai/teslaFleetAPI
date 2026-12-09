@@ -998,6 +998,55 @@ for (const raw of [GURO_FULL, GURO_SHORT]) {
   ]);
 }
 
+for (const status of [401, 403]) {
+  const fetchImpl = mockFetch([
+    {
+      match: (u) => u.startsWith('https://dapi.kakao.com/v2/local/search/address.json'),
+      handle: () => new Response(JSON.stringify({
+        errorType: 'NotAuthorizedError',
+        message: 'disabled OPEN_MAP_AND_LOCAL service',
+      }), { status, headers: { 'set-cookie': 'sekrit', 'www-authenticate': `KakaoAK ${FAKE_REST_KEY}` } }),
+    },
+    ...guroRoutes(),
+  ]);
+  const result = await resolveAddressQuery(GURO_FULL, { fetch: fetchImpl, apiKey: FAKE_REST_KEY });
+  assert.equal(result.resolved, true, `status ${status}`);
+  assert.equal(result.text, `${GURO_NAME} ${GURO_ROAD}`);
+  assert.equal(result.reason, undefined);
+  const dumped = JSON.stringify(result);
+  assert.equal(dumped.includes('NotAuthorizedError'), false);
+  assert.equal(dumped.includes('OPEN_MAP'), false);
+  assert.equal(dumped.includes('disabled'), false);
+  assert.equal(dumped.includes(FAKE_REST_KEY), false);
+  assert.deepEqual(fetchImpl.calls.map((c) => c.url), [
+    kakaoOfficialAddressUrl(GURO_QUERY),
+    kakaoKeywordSearchUrl(GURO_QUERY),
+  ]);
+  assertNoKeywordSecret(result);
+}
+
+{
+  const fetchImpl = mockFetch([
+    {
+      match: (u) => u.startsWith('https://dapi.kakao.com/'),
+      handle: () => new Response(JSON.stringify({
+        errorType: 'NotAuthorizedError',
+        message: 'disabled OPEN_MAP_AND_LOCAL service',
+      }), { status: 403 }),
+    },
+    {
+      match: (u) => u === kakaoKeywordSearchUrl(GURO_QUERY),
+      handle: () => new Response(JSON.stringify({ addr_count: 0, address: [], place: [] }), { status: 200 }),
+    },
+  ]);
+  const result = await resolveAddressQuery(GURO_SHORT, { fetch: fetchImpl, apiKey: FAKE_REST_KEY });
+  assert.equal(result.resolved, false);
+  assert.equal(result.reason, 'no_result');
+  assert.equal(result.text.includes('OPEN_MAP'), false);
+  assert.equal(result.text.includes('NotAuthorizedError'), false);
+  assert.equal(/^[a-z0-9_]+$/.test(result.reason), true);
+}
+
 {
   const raw = GURO_FULL;
   const fetchImpl = mockFetch([{
