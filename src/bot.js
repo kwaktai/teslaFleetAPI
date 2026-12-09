@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fleetFetch } from './tesla.js';
 import { sendCommand } from './commands.js';
-import { findKakaoTarget, fallbackKakaoText, resolveKakaoShare, resolvePlaceKeyword, isPlaceKeyword } from './kakaoNav.js';
+import { findKakaoTarget, fallbackKakaoText, resolveKakaoShare, resolvePlaceKeyword, resolveAddressQuery, isPlaceKeyword, isAddressQuery, stripPhones, maskPhones } from './kakaoNav.js';
 import { DEFAULT_ENDPOINTS, products as ownerProducts, vehicleData as ownerVehicleData, wakeUp as ownerWake } from './ownerApi.js';
 import { ownerAccessToken } from './ownerStore.js';
 
@@ -499,8 +499,8 @@ function kakaoLogFields(resolved) {
   return out;
 }
 
-// 카카오 공유 문구·장소 이름 해석은 차 깨우기 예산(SAY_BUDGET_MS)과 따로, 약 5초 안에서 끝낸다.
-// 실패해도 예외로 요청을 끊지 않고, 장소 검색이 안 되면 원문을 그대로 보낸다.
+// 카카오 공유 문구·장소 이름·주소 해석은 차 깨우기 예산(SAY_BUDGET_MS)과 따로, 약 5초 안에서 끝낸다.
+// 실패해도 예외로 요청을 끊지 않는다. 주소 해석이 안 되면 전화번호만 뺀 원문을 보낸다.
 async function prepareNavText(raw) {
   try {
     const share = await resolveKakaoShare(raw);
@@ -511,6 +511,10 @@ async function prepareNavText(raw) {
     if (place.keyword) {
       return { address: normalizeNavText(place.text), kakao: kakaoLogFields(place) };
     }
+    const addr = await resolveAddressQuery(raw);
+    if (addr.addressQuery) {
+      return { address: normalizeNavText(addr.text), kakao: kakaoLogFields(addr) };
+    }
     return { address: normalizeNavText(share.text), kakao: {} };
   } catch {
     let text = String(raw ?? '');
@@ -520,6 +524,9 @@ async function prepareNavText(raw) {
         text = fallbackKakaoText(text);
         kakao = { kakaoReason: 'error' };
       } else if (isPlaceKeyword(text)) {
+        kakao = { kakaoReason: 'error' };
+      } else if (isAddressQuery(text)) {
+        text = stripPhones(text);
         kakao = { kakaoReason: 'error' };
       }
     } catch {
@@ -536,7 +543,16 @@ async function handleNav(req, res) {
   const address = prepared.address;
   const kakao = prepared.kakao;
   const reply = (text, extra = {}) => {
-    logSiri({ q: String(raw ?? ''), address, dry, siri: !!req.siri, reply: text, ...kakao, ...extra, intent: 'nav' });
+    logSiri({
+      q: maskPhones(String(raw ?? '')),
+      address: maskPhones(address),
+      dry,
+      siri: !!req.siri,
+      reply: maskPhones(text),
+      ...kakao,
+      ...extra,
+      intent: 'nav',
+    });
     res.type('text/plain; charset=utf-8').send(text);
   };
   try {

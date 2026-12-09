@@ -14,6 +14,11 @@
 // 이어서 같은 장소 페이지 메타를 읽고, 그게 실패하면 검색 결과의 이름·도로명주소를 쓴다.
 // KAKAO_REST_API_KEY 가 있으면 로컬 키워드 API 를 먼저 본다. 없거나 실패하면 공개 검색으로 간다.
 // 검색도 요청당 약 3초이고, 장소 페이지와 합쳐 약 5초다. 실패하면 원문을 그대로 둔다.
+//
+// 주소로 보이는 문장도 같은 예산 안에서 도로명으로 다듬는다.
+// 검색 전에 전화번호, 층·호, 주소 뒤에 붙은 사람·상호를 걷어 낸다.
+// 키가 있으면 로컬 주소 검색(address.json)을 먼저 보고, 없거나 실패하면 공개 검색의
+// address[0] 도로명·건물명을 쓴다. 애매하거나 실패하면 전화번호만 뺀 원문을 보낸다.
 
 export const KAKAO_SHORT_TIMEOUT_MS = 3_000;
 export const KAKAO_PLACE_TIMEOUT_MS = 3_000;
@@ -575,7 +580,7 @@ function keywordHitText(hit) {
   return { name: hit.name, address };
 }
 
-async function searchKeyword(fetchImpl, url, { deadline, timeoutMs, headers, parse }) {
+async function fetchOkText(fetchImpl, url, { deadline, timeoutMs, headers }) {
   const budget = Math.min(timeoutMs, timeLeft(deadline));
   if (!(budget > 0)) return { reason: 'timeout' };
   let res;
@@ -589,19 +594,24 @@ async function searchKeyword(fetchImpl, url, { deadline, timeoutMs, headers, par
     await discardBody(res);
     return { reason: httpReason(status) };
   }
-  let body = '';
   try {
     const textMs = Math.min(timeoutMs, timeLeft(deadline));
     if (!(textMs > 0)) {
       await discardBody(res);
       return { reason: 'timeout' };
     }
-    body = await readResponseText(res, textMs);
+    const text = await readResponseText(res, textMs);
+    return { text: String(text).slice(0, 200_000) };
   } catch (err) {
     await discardBody(res);
     return { reason: isTimeout(err) ? 'timeout' : 'fetch_error' };
   }
-  const parsed = parse(String(body).slice(0, 200_000));
+}
+
+async function searchKeyword(fetchImpl, url, { deadline, timeoutMs, headers, parse }) {
+  const got = await fetchOkText(fetchImpl, url, { deadline, timeoutMs, headers });
+  if (got.reason) return { reason: got.reason };
+  const parsed = parse(got.text);
   if (parsed.error) return { reason: parsed.error };
   if (!parsed.places.length) return { reason: 'no_result' };
   return { hit: parsed.places[0] };
@@ -703,5 +713,271 @@ export async function resolvePlaceKeyword(raw, options = {}) {
     return keywordFail(original, 'timeout', { id: hit.id });
   } catch (err) {
     return keywordFail(original, isTimeout(err) ? 'timeout' : 'fetch_error');
+  }
+}
+
+// 010 / 02 / 지역번호. 구분자는 공백·하이픈·점. 번지(197-7)나 호수와 겹치지 않게 번호 덩어리만 본다.
+function phonePattern() {
+  return /(?<!\d)(?:01[016789]|02|0(?:3[1-3]|4[1-4]|5[1-5]|6[1-4]))[-\s.]*\d{3,4}[-\s.]*\d{4}(?!\d)/g;
+}
+
+export function stripPhones(raw) {
+  return String(raw ?? '').replace(phonePattern(), ' ');
+}
+
+export function maskPhones(raw) {
+  return String(raw ?? '').replace(phonePattern(), (full) => {
+    const digits = full.replace(/\D/g, '');
+    const prefix = digits.startsWith('02') ? '02' : digits.slice(0, 3);
+    return `${prefix}-****-****`;
+  });
+}
+
+function phoneStrippedNavText(raw) {
+  return stripPhones(raw).replace(/\s+/g, ' ').trim();
+}
+
+const BUILDING_HINT_RE = /타워|빌딩|아파트|오피스텔|센터|플라자|빌라|맨션|타운|상가|하우스/;
+const COMPANY_SUFFIX_RE = /(?:전자|산업|상사|물산|제약|통신|건설)$/;
+
+function isAddressAnchor(token) {
+  if (/^\d{1,5}(?:-\d{1,5})?$/.test(token)) return true;
+  if (BUILDING_HINT_RE.test(token)) return true;
+  if (/[가-힣]/.test(token) && /\d/.test(token) && /(?:동|리|로|길|대로|번길|가|차)$/.test(token)) return true;
+  return false;
+}
+
+function isTrailingName(token) {
+  if (!token || BUILDING_HINT_RE.test(token)) return false;
+  if (/^(?:\(주\)|㈜|주식회사)$/.test(token)) return true;
+  if (/(?:시|도|구|군|읍|면|동|리|로|길|대로)$/.test(token)) return false;
+  if (COMPANY_SUFFIX_RE.test(token) && !/\d/.test(token)) return true;
+  return /^[가-힣]{2,4}$/.test(token);
+}
+
+// 검색용. 전화번호·층·호를 빼고, 번지·건물 뒤에 붙은 사람·상호만 걷어 낸다.
+export function cleanAddressForSearch(raw) {
+  let s = phoneStrippedNavText(raw);
+  s = s.replace(/(?:지하\s*)?\d{1,4}\s*층/g, ' ');
+  s = s.replace(/\d{1,5}\s*호(?!\d)/g, ' ');
+  s = s.replace(/\s+/g, ' ').trim();
+  const tokens = s.split(' ').filter(Boolean);
+  let anchor = -1;
+  for (let i = 0; i < tokens.length; i++) {
+    if (isAddressAnchor(tokens[i])) anchor = i;
+  }
+  if (anchor < 0) return s;
+  const kept = tokens.slice(0, anchor + 1);
+  for (const token of tokens.slice(anchor + 1)) {
+    if (!isTrailingName(token)) kept.push(token);
+  }
+  return kept.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+export function isAddressQuery(raw) {
+  const s = keywordText(raw);
+  if (!s || s.length > 160) return false;
+  if (hasLink(s)) return false;
+  if (!looksLikeAddress(s)) return false;
+  return true;
+}
+
+export function kakaoOfficialAddressUrl(query) {
+  return `https://dapi.kakao.com/v2/local/search/address.json?query=${encodeURIComponent(query)}`;
+}
+
+function foldName(s) {
+  return String(s ?? '')
+    .replace(/\s+/g, '')
+    .replace(/Ⅱ/g, '2')
+    .replace(/Ⅲ/g, '3')
+    .replace(/Ⅰ/g, '1')
+    .replace(/(\d)차/g, '$1')
+    .toLowerCase();
+}
+
+function foldSpace(s) {
+  return String(s ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function roadPiece(related) {
+  const first = String(related || '').split('|')[0];
+  const name = first.split('^')[0].trim();
+  if (!/[가-힣]/.test(name) || !/\d/.test(name)) return '';
+  return name;
+}
+
+function pickBuildingPlace(places, building, road) {
+  const want = foldName(building);
+  const roadKey = foldSpace(road);
+  if (!want || !roadKey) return null;
+  const sameRoad = [];
+  for (const item of places) {
+    const name = cleanPlain(item?.name, 80);
+    const itemRoad = cleanPlain(item?.new_address, 200);
+    const id = String(item?.confirmid ?? '').trim();
+    if (!name || !itemRoad || foldSpace(itemRoad) !== roadKey || !PLACE_ID_RE.test(id)) continue;
+    sameRoad.push({
+      name,
+      id,
+      lon: finiteCoord(item?.lon, -180, 180),
+      lat: finiteCoord(item?.lat, -90, 90),
+      folded: foldName(name),
+    });
+  }
+  const exact = sameRoad.filter((p) => p.folded === want);
+  if (exact.length === 1) return exact[0];
+  return null;
+}
+
+function parseOfficialAddress(body) {
+  const data = parseJsonBody(body);
+  if (!data || typeof data !== 'object' || !Array.isArray(data.documents)) return { error: 'bad_json' };
+  const total = Number(data.meta?.total_count);
+  if ((Number.isFinite(total) && total > 1) || data.documents.length > 1) return { ambiguous: true };
+  if (!data.documents.length) return { empty: true };
+  const doc = data.documents[0];
+  const road = cleanPlain(doc?.road_address?.address_name, 200);
+  const building = cleanPlain(doc?.road_address?.building_name, 80);
+  if (!road || !/[가-힣]/.test(road) || !/\d/.test(road)) return { empty: true };
+  if (isBridgeDescription(road) || (building && isBridgeDescription(building))) return { empty: true };
+  return {
+    hit: {
+      name: building,
+      road,
+      lon: finiteCoord(doc?.x, -180, 180),
+      lat: finiteCoord(doc?.y, -90, 90),
+    },
+  };
+}
+
+function parseKeyFreeAddress(body) {
+  const data = parseJsonBody(body);
+  if (!data || typeof data !== 'object') return { error: 'bad_json' };
+  const addrList = Array.isArray(data.address) ? data.address : null;
+  if (!addrList && !Array.isArray(data.place)) return { error: 'bad_json' };
+  const list = addrList || [];
+  const addrCount = Number(data.addr_count);
+  if ((Number.isFinite(addrCount) && addrCount > 1) || list.length > 1) return { ambiguous: true };
+  const places = Array.isArray(data.place) ? data.place : [];
+  if (list.length === 1) {
+    const item = list[0];
+    const piece = roadPiece(item?.related_address);
+    const prefix = cleanPlain(item?.related_prefix_address, 40)
+      || cleanPlain([item?.d1_name, item?.d2_name].filter(Boolean).join(' '), 40);
+    const road = cleanPlain(`${prefix} ${piece}`.trim(), 200);
+    const building = cleanPlain(item?.related_address_building_name, 80);
+    if (road && /[가-힣]/.test(road) && /\d/.test(road) && !isBridgeDescription(road) && !(building && isBridgeDescription(building))) {
+      const matched = pickBuildingPlace(places, building, road);
+      return {
+        hit: {
+          name: matched?.name || building || '',
+          road,
+          id: matched?.id || '',
+          lon: matched?.lon ?? finiteCoord(item?.lon, -180, 180),
+          lat: matched?.lat ?? finiteCoord(item?.lat, -90, 90),
+        },
+      };
+    }
+  }
+  return { empty: true, places };
+}
+
+function addressFail(original, reason, extra = {}) {
+  const out = {
+    kakao: true,
+    addressQuery: true,
+    resolved: false,
+    text: phoneStrippedNavText(original),
+    reason: safeReason(reason),
+  };
+  if (extra.id && PLACE_ID_RE.test(String(extra.id))) out.id = String(extra.id);
+  return out;
+}
+
+function addressSuccess(hit) {
+  const name = cleanPlain(hit?.name, 80);
+  const road = cleanPlain(hit?.road, 200);
+  const text = phoneStrippedNavText(name ? `${name} ${road}` : road);
+  const out = {
+    kakao: true,
+    addressQuery: true,
+    resolved: true,
+    text,
+    address: road,
+  };
+  if (name) out.name = name;
+  if (hit?.id && PLACE_ID_RE.test(String(hit.id))) out.id = String(hit.id);
+  if (Number.isFinite(hit?.lon) && Number.isFinite(hit?.lat)) {
+    out.lon = hit.lon;
+    out.lat = hit.lat;
+  }
+  return out;
+}
+
+/**
+ * 주소로 보이는 문장을 "<건물·장소 이름> <도로명주소>" 로 바꾼다.
+ * 링크가 있거나 주소가 아니면 요청하지 않는다.
+ * 실패·애매하면 전화번호만 뺀 원문을 돌려주고 예외는 던지지 않는다.
+ */
+export async function resolveAddressQuery(raw, options = {}) {
+  const original = String(raw ?? '');
+  let query = '';
+  try {
+    if (!isAddressQuery(original)) return { kakao: false, addressQuery: false, resolved: false, text: original };
+    query = cleanAddressForSearch(original);
+    if (!query) return addressFail(original, 'no_result');
+  } catch {
+    return { kakao: false, addressQuery: false, resolved: false, text: original };
+  }
+
+  const fetchImpl = options.fetch || kakaoNavRuntime.fetch;
+  const budgetMs = options.budgetMs ?? KAKAO_RESOLVE_BUDGET_MS;
+  const searchTimeoutMs = options.searchTimeoutMs ?? KAKAO_SEARCH_TIMEOUT_MS;
+  const deadline = Date.now() + budgetMs;
+  let key = '';
+  try {
+    key = restApiKey(options);
+  } catch {
+    key = '';
+  }
+
+  const applyParsed = (parsed) => {
+    if (parsed?.hit?.road) return { hit: parsed.hit };
+    if (parsed?.ambiguous) return { reason: 'ambiguous' };
+    if (parsed?.error) return { reason: parsed.error };
+    return { reason: 'no_result' };
+  };
+
+  try {
+    let hit = null;
+    let lastReason = 'no_result';
+    if (key && timeLeft(deadline) > 0) {
+      const official = await fetchOkText(fetchImpl, kakaoOfficialAddressUrl(query), {
+        deadline,
+        timeoutMs: searchTimeoutMs,
+        headers: { Authorization: `KakaoAK ${key}`, Accept: 'application/json' },
+      });
+      if (official.text) {
+        const applied = applyParsed(parseOfficialAddress(official.text));
+        if (applied.hit) hit = applied.hit;
+        else lastReason = applied.reason;
+      } else lastReason = official.reason || 'fetch_error';
+    }
+    if (!hit && timeLeft(deadline) > 0) {
+      const found = await fetchOkText(fetchImpl, kakaoKeywordSearchUrl(query), {
+        deadline,
+        timeoutMs: searchTimeoutMs,
+      });
+      if (found.text) {
+        const applied = applyParsed(parseKeyFreeAddress(found.text));
+        if (applied.hit) hit = applied.hit;
+        else lastReason = applied.reason;
+      } else return addressFail(original, found.reason || lastReason);
+    }
+    if (!hit) return addressFail(original, lastReason === 'no_result' && timeLeft(deadline) <= 0 ? 'timeout' : lastReason);
+    return addressSuccess(hit);
+  } catch (err) {
+    return addressFail(original, isTimeout(err) ? 'timeout' : 'fetch_error');
   }
 }
