@@ -19,9 +19,15 @@ const {
   resolveKakaoShare,
   looksLikeAddress,
   isPlaceKeyword,
+  isAddressQuery,
+  stripPhones,
+  maskPhones,
+  cleanAddressForSearch,
   kakaoKeywordSearchUrl,
   kakaoOfficialKeywordUrl,
+  kakaoOfficialAddressUrl,
   resolvePlaceKeyword,
+  resolveAddressQuery,
 } = await import('../src/kakaoNav.js');
 
 delete process.env.KAKAO_REST_API_KEY;
@@ -829,6 +835,279 @@ for (const plain of [
   } finally {
     delete process.env.KAKAO_REST_API_KEY;
   }
+}
+
+const GURO_FULL = '서울시 구로구 구로3동 197-7 에이스테크노타워2차 501호 송우전자 곡일태 010 8873 0008';
+const GURO_SHORT = '서울시 구로구 구로3동 197-7 에이스테크노타워2차 501호';
+const GURO_QUERY = '서울시 구로구 구로3동 197-7 에이스테크노타워2차';
+const GURO_ROAD = '서울 구로구 디지털로31길 19';
+const GURO_NAME = '에이스테크노타워 2차';
+const GURO_ID = '17360546';
+
+assert.equal(cleanAddressForSearch(GURO_FULL), GURO_QUERY);
+assert.equal(cleanAddressForSearch(GURO_SHORT), GURO_QUERY);
+assert.equal(cleanAddressForSearch('서울시 구로구 구로3동 197-7'), '서울시 구로구 구로3동 197-7');
+assert.equal(stripPhones(GURO_FULL).includes('8873'), false);
+assert.equal(stripPhones(GURO_FULL).includes('0008'), false);
+assert.equal(stripPhones(GURO_FULL).includes('197-7'), true);
+assert.equal(stripPhones('02-1234-5678 서울시 강남구').includes('1234'), false);
+assert.equal(stripPhones('031 234 5678').trim(), '');
+assert.equal(stripPhones('010.8873.0008').includes('8873'), false);
+assert.equal(maskPhones(GURO_FULL).includes('8873'), false);
+assert.equal(maskPhones(GURO_FULL).includes('0008'), false);
+assert.equal(maskPhones(GURO_FULL).includes('010-****-****'), true);
+assert.equal(maskPhones('02 1234 5678').includes('02-****-****'), true);
+assert.equal(maskPhones('197-7').includes('197-7'), true);
+assert.equal(isAddressQuery(GURO_FULL), true);
+assert.equal(isAddressQuery(GURO_SHORT), true);
+assert.equal(isPlaceKeyword(GURO_FULL), false);
+assert.equal(isAddressQuery('[네이버 지도] 서울 강남구 삼성로 620 https://naver.me/abc'), false);
+assert.equal(isAddressQuery(NOBLE.share), false);
+assert.equal(isAddressQuery(KAMAGOL.keyword), false);
+
+function guroSearchJson() {
+  return JSON.stringify({
+    addr_count: 1,
+    address: [{
+      docid: 'J149443306',
+      addr: '서울 구로구 구로동 197-7',
+      related_prefix_address: '서울 구로구',
+      related_address: '디지털로31길 19^476511,1107077',
+      related_address_building_name: '에이스테크노타워Ⅱ',
+      lon: '126.893689871264',
+      lat: '37.484935321959',
+    }],
+    place: [
+      {
+        confirmid: '8238486',
+        name: 'IBK기업은행 구로디지털',
+        new_address: GURO_ROAD,
+        address: '서울 구로구 구로동 197-7',
+        tel: 'SECRET_TEL',
+      },
+      {
+        confirmid: GURO_ID,
+        name: GURO_NAME,
+        new_address: GURO_ROAD,
+        address: '서울 구로구 구로동 197-7',
+        tel: 'SECRET_TEL',
+      },
+      {
+        confirmid: '1320908298',
+        name: '에이스테크노타워2차 주차장',
+        new_address: '',
+        tel: 'SECRET_TEL',
+      },
+    ],
+  });
+}
+
+function guroRoutes() {
+  return [{
+    match: (u) => u === kakaoKeywordSearchUrl(GURO_QUERY),
+    handle: () => new Response(guroSearchJson(), {
+      status: 200,
+      headers: { 'content-type': 'application/json', 'set-cookie': 'session=sekrit' },
+    }),
+  }];
+}
+
+for (const raw of [GURO_FULL, GURO_SHORT]) {
+  let calls = 0;
+  const share = await resolvePlaceKeyword(raw, { fetch: () => { calls += 1; throw new Error('no'); } });
+  assert.equal(calls, 0);
+  assert.equal(share.keyword, false);
+  assert.equal(share.text, raw);
+  const fetchImpl = mockFetch(guroRoutes());
+  const result = await resolveAddressQuery(raw, { fetch: fetchImpl, apiKey: '' });
+  assert.equal(result.addressQuery, true);
+  assert.equal(result.resolved, true);
+  assert.equal(result.text, `${GURO_NAME} ${GURO_ROAD}`);
+  assert.equal(result.name, GURO_NAME);
+  assert.equal(result.address, GURO_ROAD);
+  assert.equal(result.id, GURO_ID);
+  assert.equal(result.text.includes('501'), false);
+  assert.equal(result.text.includes('송우전자'), false);
+  assert.equal(result.text.includes('곡일태'), false);
+  assert.equal(result.text.includes('8873'), false);
+  assert.equal(result.text.includes('IBK'), false);
+  assert.deepEqual(fetchImpl.calls.map((c) => c.url), [kakaoKeywordSearchUrl(GURO_QUERY)]);
+  assert.equal(fetchImpl.calls[0].headers.Authorization, undefined);
+  assert.equal(fetchImpl.calls.some((c) => c.url.includes('place.map.kakao.com')), false);
+  assertNoKeywordSecret(result);
+  assert.equal(JSON.stringify(result).includes('8873'), false);
+}
+
+{
+  const raw = '서울시 구로구 구로3동 197-7 501호';
+  const fetchImpl = mockFetch([{
+    match: (u) => u === kakaoKeywordSearchUrl('서울시 구로구 구로3동 197-7'),
+    handle: () => new Response(guroSearchJson(), { status: 200 }),
+  }]);
+  const result = await resolveAddressQuery(raw, { fetch: fetchImpl, apiKey: '' });
+  assert.equal(result.text, `${GURO_NAME} ${GURO_ROAD}`);
+  assert.equal(result.id, GURO_ID);
+  assert.equal(result.text.includes('501'), false);
+}
+
+{
+  const official = {
+    meta: { total_count: 1 },
+    documents: [{
+      address_name: '서울 구로구 구로동 197-7',
+      x: '126.89376718',
+      y: '37.48487602',
+      road_address: { address_name: GURO_ROAD, building_name: '에이스테크노타워2차' },
+      phone: 'SECRET_TEL',
+    }],
+  };
+  for (const raw of [GURO_FULL, GURO_SHORT]) {
+    const fetchImpl = mockFetch([{
+      match: (u) => u === kakaoOfficialAddressUrl(GURO_QUERY),
+      handle: (_u, init) => {
+        assert.equal(init.headers.Authorization, `KakaoAK ${FAKE_REST_KEY}`);
+        return new Response(JSON.stringify(official), { status: 200, headers: { 'set-cookie': 'sekrit' } });
+      },
+    }]);
+    const result = await resolveAddressQuery(raw, { fetch: fetchImpl, apiKey: FAKE_REST_KEY });
+    assert.equal(result.resolved, true);
+    assert.equal(result.text, `에이스테크노타워2차 ${GURO_ROAD}`);
+    assert.equal(result.name, '에이스테크노타워2차');
+    assert.equal(result.address, GURO_ROAD);
+    assert.equal(fetchImpl.calls.some((c) => c.url.includes('search.map.kakao.com')), false);
+    assert.equal(fetchImpl.calls.some((c) => c.url.includes(FAKE_REST_KEY)), false);
+    assert.equal(JSON.stringify(result).includes('8873'), false);
+    assert.equal(JSON.stringify(result).includes(FAKE_REST_KEY), false);
+    assertNoKeywordSecret(result);
+  }
+}
+
+{
+  const fetchImpl = mockFetch([
+    {
+      match: (u) => u.startsWith('https://dapi.kakao.com/v2/local/search/address.json'),
+      handle: () => new Response(JSON.stringify({ meta: { total_count: 0 }, documents: [] }), { status: 200 }),
+    },
+    ...guroRoutes(),
+  ]);
+  const result = await resolveAddressQuery(GURO_SHORT, { fetch: fetchImpl, apiKey: FAKE_REST_KEY });
+  assert.equal(result.text, `${GURO_NAME} ${GURO_ROAD}`);
+  assert.deepEqual(fetchImpl.calls.map((c) => c.url), [
+    kakaoOfficialAddressUrl(GURO_QUERY),
+    kakaoKeywordSearchUrl(GURO_QUERY),
+  ]);
+}
+
+for (const status of [401, 403]) {
+  const fetchImpl = mockFetch([
+    {
+      match: (u) => u.startsWith('https://dapi.kakao.com/v2/local/search/address.json'),
+      handle: () => new Response(JSON.stringify({
+        errorType: 'NotAuthorizedError',
+        message: 'disabled OPEN_MAP_AND_LOCAL service',
+      }), { status, headers: { 'set-cookie': 'sekrit', 'www-authenticate': `KakaoAK ${FAKE_REST_KEY}` } }),
+    },
+    ...guroRoutes(),
+  ]);
+  const result = await resolveAddressQuery(GURO_FULL, { fetch: fetchImpl, apiKey: FAKE_REST_KEY });
+  assert.equal(result.resolved, true, `status ${status}`);
+  assert.equal(result.text, `${GURO_NAME} ${GURO_ROAD}`);
+  assert.equal(result.reason, undefined);
+  const dumped = JSON.stringify(result);
+  assert.equal(dumped.includes('NotAuthorizedError'), false);
+  assert.equal(dumped.includes('OPEN_MAP'), false);
+  assert.equal(dumped.includes('disabled'), false);
+  assert.equal(dumped.includes(FAKE_REST_KEY), false);
+  assert.deepEqual(fetchImpl.calls.map((c) => c.url), [
+    kakaoOfficialAddressUrl(GURO_QUERY),
+    kakaoKeywordSearchUrl(GURO_QUERY),
+  ]);
+  assertNoKeywordSecret(result);
+}
+
+{
+  const fetchImpl = mockFetch([
+    {
+      match: (u) => u.startsWith('https://dapi.kakao.com/'),
+      handle: () => new Response(JSON.stringify({
+        errorType: 'NotAuthorizedError',
+        message: 'disabled OPEN_MAP_AND_LOCAL service',
+      }), { status: 403 }),
+    },
+    {
+      match: (u) => u === kakaoKeywordSearchUrl(GURO_QUERY),
+      handle: () => new Response(JSON.stringify({ addr_count: 0, address: [], place: [] }), { status: 200 }),
+    },
+  ]);
+  const result = await resolveAddressQuery(GURO_SHORT, { fetch: fetchImpl, apiKey: FAKE_REST_KEY });
+  assert.equal(result.resolved, false);
+  assert.equal(result.reason, 'no_result');
+  assert.equal(result.text.includes('OPEN_MAP'), false);
+  assert.equal(result.text.includes('NotAuthorizedError'), false);
+  assert.equal(/^[a-z0-9_]+$/.test(result.reason), true);
+}
+
+{
+  const raw = GURO_FULL;
+  const fetchImpl = mockFetch([{
+    match: (u) => u === kakaoKeywordSearchUrl(GURO_QUERY),
+    handle: () => new Response(JSON.stringify({ addr_count: 0, address: [], place: [], tel: 'SECRET_TEL' }), {
+      status: 200,
+      headers: { 'set-cookie': 'sekrit' },
+    }),
+  }]);
+  const result = await resolveAddressQuery(raw, { fetch: fetchImpl, apiKey: '' });
+  assert.equal(result.resolved, false);
+  assert.equal(result.reason, 'no_result');
+  assert.equal(result.text.includes('8873'), false);
+  assert.equal(result.text.includes('0008'), false);
+  assert.equal(result.text.includes('501호'), true);
+  assert.equal(result.text.includes('송우전자'), true);
+  assert.equal(result.text.includes('에이스테크노타워2차'), true);
+  assertNoKeywordSecret(result);
+}
+
+{
+  const fetchImpl = mockFetch([{
+    match: () => true,
+    handle: () => new Response(JSON.stringify({
+      addr_count: 2,
+      address: [{ related_prefix_address: '서울', related_address: '테헤란로 1^1,1', related_address_building_name: '가' }, { related_prefix_address: '서울', related_address: '테헤란로 2^1,1' }],
+      place: [],
+    }), { status: 200 }),
+  }]);
+  const result = await resolveAddressQuery('서울시 강남구 테헤란로 152', { fetch: fetchImpl, apiKey: '' });
+  assert.equal(result.reason, 'ambiguous');
+  assert.equal(result.resolved, false);
+  assert.equal(result.text, '서울시 강남구 테헤란로 152');
+}
+
+{
+  const started = Date.now();
+  const result = await within(800, () => resolveAddressQuery(GURO_FULL, {
+    fetch: () => new Promise(() => {}),
+    apiKey: '',
+    searchTimeoutMs: 40,
+    budgetMs: 5_000,
+  }));
+  assert.equal(result.reason, 'timeout');
+  assert.equal(result.resolved, false);
+  assert.equal(result.text.includes('8873'), false);
+  assert.equal(result.text.includes('501호'), true);
+  assert.equal(result.text.includes('곡일태'), true);
+  assert.ok(Date.now() - started < 500, `elapsed ${Date.now() - started}`);
+}
+
+{
+  const naver = '[네이버 지도]\n청담이룸의원\n서울 강남구 삼성로 620\nhttps://naver.me/xAbCdEfGh';
+  let calls = 0;
+  const result = await resolveAddressQuery(naver, { fetch: () => { calls += 1; throw new Error('no'); } });
+  assert.equal(calls, 0);
+  assert.equal(result.addressQuery, false);
+  assert.equal(result.text, naver);
+  const share = await resolveAddressQuery(NOBLE.share, { fetch: () => { calls += 1; throw new Error('no'); } });
+  assert.equal(calls, 0);
+  assert.equal(share.addressQuery, false);
 }
 
 console.log('OK kakao-nav');

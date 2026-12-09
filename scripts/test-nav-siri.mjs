@@ -17,10 +17,10 @@ process.env.TESLA_DOMAIN = 'example.test';
 const express = (await import('express')).default;
 const { ensureApiKey, requireApiKey } = await import('../src/auth.js');
 const { botRouter, normalizeNavText, buildNavPayload, navReplyText, parseIntent } = await import('../src/bot.js');
-const { kakaoNavRuntime, kakaoKeywordSearchUrl } = await import('../src/kakaoNav.js');
+const { kakaoNavRuntime, kakaoKeywordSearchUrl, cleanAddressForSearch } = await import('../src/kakaoNav.js');
 delete process.env.KAKAO_REST_API_KEY;
 
-// 일반 주소·네이버 문구는 카카오 해석 요청을 하지 않아야 한다.
+// 주소는 카카오 해석을 시도하고, 실패하면 원문을 보낸다. 네이버 공유 문구는 요청하지 않는다.
 let kakaoFetches = 0;
 kakaoNavRuntime.fetch = () => {
   kakaoFetches += 1;
@@ -195,9 +195,10 @@ const full = { 'X-API-Key': FULL_KEY };
   assert.equal(dry.command, 'navigation_request');
   assert.ok(log.some((e) => e.intent === 'lock'));
   assert.ok(nav.some((e) => e.reply === '복사된 주소가 없어요'));
-  assert.equal(kakaoFetches, 0);
+  assert.equal(kakaoFetches, 2);
   assert.equal(dry.kakaoId, undefined);
-  assert.equal(dry.kakaoReason, undefined);
+  assert.equal(dry.kakaoName, undefined);
+  assert.equal(dry.kakaoReason, 'fetch_error');
 }
 
 const NOBLE = {
@@ -542,21 +543,28 @@ function keywordSearchBody() {
   let calls = 0;
   kakaoNavRuntime.fetch = () => {
     calls += 1;
-    throw new Error('address must not fetch SECRET_TEL');
+    throw new Error('address lookup failed SECRET_TEL');
   };
   const address = '서울시 강남구 테헤란로 152';
   const naver = '[네이버 지도]\n청담이룸의원\n서울 강남구 삼성로 620\nhttps://naver.me/xAbCdEfGh';
-  for (const body of [address, naver]) {
-    const res = await request({
-      method: 'POST',
-      path: '/bot/xp/nav?dry=1',
-      headers: { ...siri, 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(body) },
-      body,
-    });
-    assert.equal(res.status, 200);
-    assert.equal(parseDry(res.body).value['android.intent.extra.TEXT'], normalizeNavText(body));
-    assert.equal(parseDry(res.body).type, 'share_ext_content_raw');
-  }
+  const addressRes = await request({
+    method: 'POST',
+    path: '/bot/xp/nav?dry=1',
+    headers: { ...siri, 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(address) },
+    body: address,
+  });
+  assert.equal(addressRes.status, 200);
+  assert.equal(parseDry(addressRes.body).value['android.intent.extra.TEXT'], address);
+  assert.equal(parseDry(addressRes.body).type, 'share_ext_content_raw');
+  assert.equal(addressRes.body.includes('SECRET_TEL'), false);
+  const naverRes = await request({
+    method: 'POST',
+    path: '/bot/xp/nav?dry=1',
+    headers: { ...siri, 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(naver) },
+    body: naver,
+  });
+  assert.equal(naverRes.status, 200);
+  assert.equal(parseDry(naverRes.body).value['android.intent.extra.TEXT'], normalizeNavText(naver));
   const shareRes = await request({
     method: 'POST',
     path: '/bot/xp/nav?dry=1',
@@ -565,8 +573,51 @@ function keywordSearchBody() {
   });
   assert.equal(shareRes.status, 200);
   assert.equal(parseDry(shareRes.body).value['android.intent.extra.TEXT'], NOBLE.name);
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
   assert.equal(shareRes.body.includes('SECRET_TEL'), false);
+}
+
+const GURO_FULL = '서울시 구로구 구로3동 197-7 에이스테크노타워2차 501호 송우전자 곡일태 010 8873 0008';
+const GURO_ROAD = '서울 구로구 디지털로31길 19';
+const GURO_NAME = '에이스테크노타워 2차';
+
+{
+  const query = cleanAddressForSearch(GURO_FULL);
+  kakaoNavRuntime.fetch = kakaoFetch([{
+    match: (u) => u === kakaoKeywordSearchUrl(query),
+    handle: () => new Response(JSON.stringify({
+      addr_count: 1,
+      address: [{
+        related_prefix_address: '서울 구로구',
+        related_address: '디지털로31길 19^1,1',
+        related_address_building_name: '에이스테크노타워Ⅱ',
+        lon: '126.89368987',
+        lat: '37.48493532',
+      }],
+      place: [
+        { confirmid: '8238486', name: 'IBK기업은행 구로디지털', new_address: GURO_ROAD, tel: 'SECRET_TEL' },
+        { confirmid: '17360546', name: GURO_NAME, new_address: GURO_ROAD, tel: 'SECRET_TEL' },
+      ],
+    }), { status: 200, headers: { 'set-cookie': 'session=sekrit' } }),
+  }]);
+  const res = await request({
+    method: 'POST',
+    path: '/bot/xp/nav?dry=1',
+    headers: { ...siri, 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(GURO_FULL) },
+    body: GURO_FULL,
+  });
+  assert.equal(res.status, 200);
+  const payload = parseDry(res.body);
+  assert.equal(payload.type, 'share_ext_content_raw');
+  assert.equal(payload.locale, 'ko-KR');
+  assert.deepEqual(payload.value, { 'android.intent.extra.TEXT': `${GURO_NAME} ${GURO_ROAD}` });
+  assert.equal('lat' in payload, false);
+  const sent = payload.value['android.intent.extra.TEXT'];
+  assert.equal(sent.includes('8873'), false);
+  assert.equal(sent.includes('0008'), false);
+  assert.equal(sent.includes('501'), false);
+  assert.equal(sent.includes('SECRET_TEL'), false);
+  assertNoLeak(res.body);
 }
 
 {
@@ -635,6 +686,19 @@ function keywordSearchBody() {
   assert.equal(slow.address, '느린장소이름');
   assert.equal(slow.kakaoName, undefined);
   assert.equal(JSON.stringify(slow).includes('SECRET'), false);
+
+  const guro = log.find((e) => e.kakaoId === '17360546' && e.kakaoName === GURO_NAME);
+  assert.ok(guro);
+  assert.equal(guro.kakaoAddress, GURO_ROAD);
+  assert.equal(guro.address, `${GURO_NAME} ${GURO_ROAD}`);
+  assert.equal(guro.q.includes('8873'), false);
+  assert.equal(guro.q.includes('0008'), false);
+  assert.equal(guro.q.includes('010-****-****'), true);
+  assert.equal(guro.q.includes('에이스테크노타워2차'), true);
+  assert.equal(guro.address.includes('8873'), false);
+  assert.equal(String(guro.reply).includes('8873'), false);
+  assert.equal(String(guro.reply).includes('SECRET_TEL'), false);
+  assertNoLeak(JSON.stringify(guro));
 }
 
 await new Promise((resolve) => server.close(resolve));
