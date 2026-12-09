@@ -7,11 +7,21 @@
 //   twitter:image 의 m=<lon>%2C<lat> = WGS84 (로그만, navigation_gps_request 로 쓰지 않음)
 // 옛 JSON place.map.kakao.com/main/v/<id> 는 404 라 호출하지 않는다.
 // 해석 예산은 약 5초. 실패해도 예외를 던지지 않고, 접두어와 URL 을 뺀 장소 이름으로 되돌린다.
+//
+// 주소도 링크도 없는 장소 이름은 카카오맵 공개 검색
+//   GET https://search.map.kakao.com/mapsearch/map.daum?q=<키워드>&msFlag=A&sort=0
+// 의 place[0].confirmid 를 쓴다. 키는 필요 없다.
+// 이어서 같은 장소 페이지 메타를 읽고, 그게 실패하면 검색 결과의 이름·도로명주소를 쓴다.
+// KAKAO_REST_API_KEY 가 있으면 로컬 키워드 API 를 먼저 본다. 없거나 실패하면 공개 검색으로 간다.
+// 검색도 요청당 약 3초이고, 장소 페이지와 합쳐 약 5초다. 실패하면 원문을 그대로 둔다.
 
 export const KAKAO_SHORT_TIMEOUT_MS = 3_000;
 export const KAKAO_PLACE_TIMEOUT_MS = 3_000;
+export const KAKAO_SEARCH_TIMEOUT_MS = 3_000;
 export const KAKAO_RESOLVE_BUDGET_MS = 5_000;
 export const KAKAO_MAX_REDIRECTS = 3;
+// 장소 이름만 검색한다. 이보다 긴 문장은 주소·메모로 보고 원문을 보낸다.
+export const PLACE_KEYWORD_MAX_LEN = 40;
 export const KAKAO_BRIDGE_DESCRIPTION = '좋은 곳을 함께 찾아가는 지도, 카카오맵';
 export const KAKAO_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -210,8 +220,33 @@ async function discardBody(res) {
   }
 }
 
+async function readResponseText(res, timeoutMs) {
+  if (!(timeoutMs > 0)) {
+    const err = new Error('timeout');
+    err.name = 'TimeoutError';
+    throw err;
+  }
+  return await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new Error('timeout');
+      err.name = 'TimeoutError';
+      reject(err);
+    }, timeoutMs);
+    Promise.resolve()
+      .then(() => res.text())
+      .then((t) => {
+        clearTimeout(timer);
+        resolve(t);
+      }, (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
 // 요청 하나의 상한. fetch 가 signal 을 무시해도 타이머로 끝낸다.
-async function requestOnce(fetchImpl, url, { timeoutMs, redirect }) {
+// headers 를 주면 kakaoHeaders() 위에 덮어 쓴다. 공유 링크 요청은 그대로다.
+async function requestOnce(fetchImpl, url, { timeoutMs, redirect, headers }) {
   if (!(timeoutMs > 0)) {
     const err = new Error('timeout');
     err.name = 'TimeoutError';
@@ -222,7 +257,7 @@ async function requestOnce(fetchImpl, url, { timeoutMs, redirect }) {
   const init = {
     method: 'GET',
     redirect,
-    headers: kakaoHeaders(),
+    headers: { ...kakaoHeaders(), ...headers },
     signal: ac.signal,
   };
   try {
@@ -324,22 +359,7 @@ async function fetchPlace(fetchImpl, id, { deadline, placeTimeoutMs }) {
       await discardBody(res);
       return { ok: false, reason: 'timeout' };
     }
-    html = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const err = new Error('timeout');
-        err.name = 'TimeoutError';
-        reject(err);
-      }, textMs);
-      Promise.resolve()
-        .then(() => res.text())
-        .then((t) => {
-          clearTimeout(timer);
-          resolve(t);
-        }, (err) => {
-          clearTimeout(timer);
-          reject(err);
-        });
-    });
+    html = await readResponseText(res, textMs);
   } catch (err) {
     await discardBody(res);
     if (isTimeout(err)) return { ok: false, reason: 'timeout' };
@@ -420,5 +440,268 @@ export async function resolveKakaoShare(raw, options = {}) {
     return out;
   } catch (err) {
     return failed(text, isTimeout(err) ? 'timeout' : 'fetch_error');
+  }
+}
+
+function keywordText(raw) {
+  return String(raw ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function cleanPlain(s, max) {
+  return String(s ?? '')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max);
+}
+
+function finiteCoord(n, min, max) {
+  const x = typeof n === 'number' ? n : Number(String(n ?? '').trim());
+  if (!Number.isFinite(x) || x < min || x > max) return undefined;
+  return x;
+}
+
+const ADMIN_TOKEN_RE = /(?:^|\s)[가-힣]{1,12}(?:특별자치시|특별자치도|특별시|광역시|시|도|구|군)(?=\s|$)/;
+
+// 주소로 보이면 장소 검색을 하지 않는다. 애매하면 주소로 본다.
+// 예: 시·도·구·군 토큰과 로·길·번길이 함께 있거나, 도로명·동·번에 숫자가 붙는 경우.
+export function looksLikeAddress(raw) {
+  const s = keywordText(raw);
+  if (!s) return false;
+  if (/[가-힣]{1,30}(?:대로|로)\s*\d/.test(s)) return true;
+  if (/[가-힣]{1,30}길\s*\d/.test(s)) return true;
+  if (/[가-힣0-9]{1,30}번길/.test(s)) return true;
+  if (/[가-힣]{1,20}\d*(?:동|리)\s*\d{1,5}(?:-\d{1,5})?/.test(s)) return true;
+  if (/[가-힣]{1,20}\d+가\s*\d{1,5}(?:-\d{1,5})?/.test(s)) return true;
+  if (/번지/.test(s)) return true;
+  const admins = s.match(new RegExp(ADMIN_TOKEN_RE.source, 'g')) || [];
+  const roads = s.match(/(?:^|\s)[가-힣0-9]{1,30}(?:대로|번길|로|길)(?=\s|$)/g) || [];
+  if (admins.length && roads.length) return true;
+  if (admins.length >= 2) return true;
+  if (admins.length && /\d/.test(s)) return true;
+  if (admins.length) {
+    const rest = s.replace(new RegExp(ADMIN_TOKEN_RE.source, 'g'), ' ').replace(/\s+/g, '').trim();
+    if (!rest) return true;
+  }
+  return false;
+}
+
+function hasLink(text) {
+  if (/https?:\/\//i.test(text)) return true;
+  if (/(?:^|[\s([「"])(?:kko\.to|naver\.me|map\.kakao\.com|place\.map\.kakao\.com|applink\.map\.kakao\.com)\//i.test(text)) return true;
+  return false;
+}
+
+// 링크가 없고 주소 꼴이 아닌 짧은 한글 장소 이름만 검색한다.
+export function isPlaceKeyword(raw) {
+  const s = keywordText(raw);
+  if (s.length < 2 || s.length > PLACE_KEYWORD_MAX_LEN) return false;
+  if (!/[가-힣]/.test(s)) return false;
+  if (hasLink(s)) return false;
+  if (looksLikeAddress(s)) return false;
+  return true;
+}
+
+export function kakaoKeywordSearchUrl(keyword) {
+  return `https://search.map.kakao.com/mapsearch/map.daum?q=${encodeURIComponent(keyword)}&msFlag=A&sort=0`;
+}
+
+export function kakaoOfficialKeywordUrl(keyword) {
+  return `https://dapi.kakao.com/v2/local/search/keyword.json?query=${encodeURIComponent(keyword)}`;
+}
+
+function usableRestKey(key) {
+  const s = String(key || '').trim();
+  if (!/^[A-Za-z0-9]{10,128}$/.test(s)) return '';
+  return s;
+}
+
+function restApiKey(options) {
+  if (Object.prototype.hasOwnProperty.call(options, 'apiKey')) return usableRestKey(options.apiKey);
+  return usableRestKey(process.env.KAKAO_REST_API_KEY);
+}
+
+function hitFromFields(id, name, road, jibun, lon, lat) {
+  if (!PLACE_ID_RE.test(id)) return null;
+  return {
+    id,
+    name: cleanPlain(name, 120),
+    road: cleanPlain(road, 200),
+    jibun: cleanPlain(jibun, 200),
+    lon: finiteCoord(lon, -180, 180),
+    lat: finiteCoord(lat, -90, 90),
+  };
+}
+
+function parseJsonBody(body) {
+  try {
+    return JSON.parse(String(body ?? '').slice(0, 200_000));
+  } catch {
+    return null;
+  }
+}
+
+// 공개 검색은 place[0] 만. 두 번째 결과(주차장 등)로 넘어가지 않는다.
+function parseKeyFreePlaces(body) {
+  const data = parseJsonBody(body);
+  if (!data || typeof data !== 'object' || !Array.isArray(data.place)) return { error: 'bad_json' };
+  if (!data.place.length) return { places: [] };
+  const item = data.place[0];
+  const hit = hitFromFields(String(item?.confirmid ?? '').trim(), item?.name, item?.new_address, item?.address, item?.lon, item?.lat);
+  return { places: hit ? [hit] : [] };
+}
+
+function parseOfficialPlaces(body) {
+  const data = parseJsonBody(body);
+  if (!data || typeof data !== 'object' || !Array.isArray(data.documents)) return { error: 'bad_json' };
+  if (!data.documents.length) return { places: [] };
+  const item = data.documents[0];
+  const hit = hitFromFields(
+    String(item?.id ?? '').trim(),
+    item?.place_name,
+    item?.road_address_name,
+    item?.address_name,
+    item?.x,
+    item?.y,
+  );
+  return { places: hit ? [hit] : [] };
+}
+
+function keywordHitText(hit) {
+  const address = hit?.road || hit?.jibun || '';
+  if (!hit?.name || !address) return null;
+  if (isBridgeDescription(hit.name) || isBridgeDescription(address)) return null;
+  return { name: hit.name, address };
+}
+
+async function searchKeyword(fetchImpl, url, { deadline, timeoutMs, headers, parse }) {
+  const budget = Math.min(timeoutMs, timeLeft(deadline));
+  if (!(budget > 0)) return { reason: 'timeout' };
+  let res;
+  try {
+    res = await requestOnce(fetchImpl, url, { timeoutMs: budget, redirect: 'manual', headers });
+  } catch (err) {
+    return { reason: isTimeout(err) ? 'timeout' : 'fetch_error' };
+  }
+  const status = Number(res?.status);
+  if (status !== 200) {
+    await discardBody(res);
+    return { reason: httpReason(status) };
+  }
+  let body = '';
+  try {
+    const textMs = Math.min(timeoutMs, timeLeft(deadline));
+    if (!(textMs > 0)) {
+      await discardBody(res);
+      return { reason: 'timeout' };
+    }
+    body = await readResponseText(res, textMs);
+  } catch (err) {
+    await discardBody(res);
+    return { reason: isTimeout(err) ? 'timeout' : 'fetch_error' };
+  }
+  const parsed = parse(String(body).slice(0, 200_000));
+  if (parsed.error) return { reason: parsed.error };
+  if (!parsed.places.length) return { reason: 'no_result' };
+  return { hit: parsed.places[0] };
+}
+
+function keywordFail(original, reason, extra = {}) {
+  const out = {
+    kakao: true,
+    keyword: true,
+    resolved: false,
+    text: original,
+    reason: safeReason(reason),
+  };
+  if (extra.id && PLACE_ID_RE.test(String(extra.id))) out.id = String(extra.id);
+  return out;
+}
+
+function keywordSuccess(id, name, address, lon, lat) {
+  const out = {
+    kakao: true,
+    keyword: true,
+    resolved: true,
+    text: `${name} ${address}`.replace(/\s+/g, ' ').trim(),
+    id: String(id),
+    name,
+    address,
+  };
+  if (Number.isFinite(lon) && Number.isFinite(lat)) {
+    out.lon = lon;
+    out.lat = lat;
+  }
+  return out;
+}
+
+/**
+ * 주소·링크가 없는 장소 이름을 "<이름> <도로명주소>" 로 바꾼다.
+ * 키워드가 아니면 text 는 원문 그대로이고 요청도 하지 않는다.
+ * 실패해도 예외를 던지지 않고 원문을 돌려준다.
+ * options.apiKey 가 있으면 그 키를, 없으면 KAKAO_REST_API_KEY 를 공식 API 에 쓴다.
+ * 빈 문자열을 넘기면 공식 API 를 건너뛴다.
+ */
+export async function resolvePlaceKeyword(raw, options = {}) {
+  const original = String(raw ?? '');
+  let keyword = '';
+  try {
+    keyword = keywordText(original);
+    if (!isPlaceKeyword(keyword)) return { kakao: false, keyword: false, resolved: false, text: original };
+  } catch {
+    return { kakao: false, keyword: false, resolved: false, text: original };
+  }
+
+  const fetchImpl = options.fetch || kakaoNavRuntime.fetch;
+  const budgetMs = options.budgetMs ?? KAKAO_RESOLVE_BUDGET_MS;
+  const searchTimeoutMs = options.searchTimeoutMs ?? KAKAO_SEARCH_TIMEOUT_MS;
+  const placeTimeoutMs = options.placeTimeoutMs ?? KAKAO_PLACE_TIMEOUT_MS;
+  const deadline = Date.now() + budgetMs;
+  let key = '';
+  try {
+    key = restApiKey(options);
+  } catch {
+    key = '';
+  }
+
+  try {
+    let hit = null;
+    let lastReason = 'no_result';
+    if (key && timeLeft(deadline) > 0) {
+      const official = await searchKeyword(fetchImpl, kakaoOfficialKeywordUrl(keyword), {
+        deadline,
+        timeoutMs: searchTimeoutMs,
+        headers: { Authorization: `KakaoAK ${key}`, Accept: 'application/json' },
+        parse: parseOfficialPlaces,
+      });
+      if (official.hit) hit = official.hit;
+      else lastReason = official.reason || 'no_result';
+    }
+    if (!hit && timeLeft(deadline) > 0) {
+      const found = await searchKeyword(fetchImpl, kakaoKeywordSearchUrl(keyword), {
+        deadline,
+        timeoutMs: searchTimeoutMs,
+        parse: parseKeyFreePlaces,
+      });
+      if (found.hit) hit = found.hit;
+      else return keywordFail(original, found.reason || lastReason);
+    }
+    if (!hit) return keywordFail(original, lastReason === 'no_result' ? 'timeout' : lastReason);
+
+    if (timeLeft(deadline) > 0) {
+      const place = await fetchPlace(fetchImpl, hit.id, { deadline, placeTimeoutMs });
+      if (place.ok) {
+        return keywordSuccess(hit.id, place.name, place.address, place.lon ?? hit.lon, place.lat ?? hit.lat);
+      }
+      const fromSearch = keywordHitText(hit);
+      if (fromSearch) return keywordSuccess(hit.id, fromSearch.name, fromSearch.address, hit.lon, hit.lat);
+      return keywordFail(original, place.reason || 'no_result', { id: hit.id });
+    }
+    const fromSearch = keywordHitText(hit);
+    if (fromSearch) return keywordSuccess(hit.id, fromSearch.name, fromSearch.address, hit.lon, hit.lat);
+    return keywordFail(original, 'timeout', { id: hit.id });
+  } catch (err) {
+    return keywordFail(original, isTimeout(err) ? 'timeout' : 'fetch_error');
   }
 }
