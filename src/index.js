@@ -29,6 +29,7 @@ import {
 } from './canlog.js';
 import { ensureKeys, publicKeyPath } from './keys.js';
 import { botRouter } from './bot.js';
+import { registerTelemetryRoutes } from './telemetry.js';
 import { loadTokens, clearTokens } from './tokenStore.js';
 import {
   buildAuthorizeUrl,
@@ -651,6 +652,8 @@ app.post('/api/vehicles/:id/command/:command', async (req, res) => {
     res.status(502).json({ error: e.message });
   }
 });
+
+registerTelemetryRoutes(app);
 
 app.use('/bot', botRouter);
 

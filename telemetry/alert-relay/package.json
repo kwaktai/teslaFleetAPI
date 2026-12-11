@@ -1,0 +1,17 @@
+{
+  "name": "tesla-alert-relay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Fleet Telemetry MQTT 구독 후 센트리 Aware/Panic 을 알림으로 보냅니다.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "mqtt": "^5.14.1"
+  }
+}
