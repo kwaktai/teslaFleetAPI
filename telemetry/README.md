@@ -68,7 +68,7 @@ node telemetry/config/render-server-config.mjs \
 
 `server.json` 은 공식 서버 설정 형식입니다. 포트 8443, `tls.server_cert` / `tls.server_key`, 레코드 `V` / `alerts` / `connectivity` / `errors` → `mqtt`, `transmit_decoded_records: true`, `logger.verbose: false`, `rate_limit.enabled: true`.
 
-v0.10.2 는 `message_interval_time` 을 읽어 두기만 하고, 실제 리미터 간격(`MessageIntervalTimeSecond`)에는 넣지 않습니다. 그래서 이 설정은 1초 센트리 샘플을 버리지 않습니다. `message_limit` 1000 / 간격 60 은 나중에 그 필드가 연결돼도 이 네 필드(초당 약 1.5건)를 통과시키는 값입니다.
+차량 설정은 `SentryMode` 만 1초 간격으로 요청합니다. `alert_types` 는 넣지 않습니다. v0.10.2 는 `message_interval_time` 을 읽어 두기만 하고, 실제 리미터 간격(`MessageIntervalTimeSecond`)에는 넣지 않습니다. 그래서 이 설정은 1초 센트리 샘플을 버리지 않습니다. `message_limit` 1000 / 간격 60 은 나중에 그 필드가 연결돼도 초당 1건인 센트리에 충분합니다.
 
 ## 3. 컴포즈
 
@@ -138,7 +138,7 @@ curl -sS -X POST -H "X-API-Key: $API_KEY" \
   "https://t.kwakhome.com/api/telemetry/config/7SAXCBE66TF488989?dry=1"
 ```
 
-`sent: false` 이고 `hostname` 이 `t.kwakhome.com`, `port` 가 `8443`, 필드가 SentryMode 1초 / Locked 5초 / DoorState 5초 / Gear 10초, `alert_types` 가 `customer` 이면 실제 등록합니다.
+`sent: false` 이고 `hostname` 이 `t.kwakhome.com`, `port` 가 `8443`, 필드가 `SentryMode` 1초뿐이면 실제 등록합니다. `alert_types` 와 잠금·기어·문 필드는 본문에 없습니다. `ca` 는 길이와 지문만 보입니다.
 
 ```sh
 curl -sS -X POST -H "X-API-Key: $API_KEY" \
@@ -170,17 +170,20 @@ Tesla 가 `exp` 를 요구하면 fleet-api 환경에 `TELEMETRY_CONFIG_TTL_DAYS=
 
 ## 7. 알림 확인
 
+차량은 `SentryMode` 만 보냅니다. 릴레이는 예전 토픽도 구독해 두므로, 잠금·기어·문·alerts 가 오면 해롭지 않게 받고 알림 문장에는 알고 있는 것만 붙입니다.
+
 토픽 (fleet-telemetry v0.10.2):
 
-- `telemetry/<VIN>/v/SentryMode|Locked|DoorState|Gear`
-- `telemetry/<VIN>/alerts/<이름>/current|history`
+- `telemetry/<VIN>/v/SentryMode` (등록하는 필드)
+- `telemetry/<VIN>/v/Locked|DoorState|Gear` 와 `telemetry/<VIN>/alerts/...` 는 구독만 유지
 
 SentryMode 는 `Off`, `Idle`, `Armed`, `Aware`, `Panic`, `Quiet` 이고, 차량이 타입을 붙이면 `SentryModeStatePanic` 처럼 옵니다. 둘 다 같은 상태로 봅니다.
 
 - Aware 로 **들어올 때** 알림, VIN 마다 5분 쿨다운
 - Panic 으로 **들어올 때** 알림, VIN 마다 1분 쿨다운
-- 예: `🚨 Xp 센트리 경보(Panic) 16:42 KST · 잠김 · P · 문 닫힘`
-- 예: `👀 Xp 센트리 감지(Aware) 16:42 KST · 잠김 · P · 문 닫힘`
+- 예: `🚨 Xp 센트리 경보(Panic) 16:42 KST`
+- 예: `👀 Xp 센트리 감지(Aware) 16:42 KST`
+- 잠금·기어·문을 받은 뒤에만 ` · 잠김 · P · 문 닫힘` 처럼 뒤에 붙습니다.
 
 v0.10.2 MQTT 지표 값에는 `created_at` 이 없습니다. 도착한 문자열 값은 지금 시각으로 보고 늦은 알림을 붙이지 않습니다. 페이로드가 `{ "value", "created_at" }` 봉투이고 시각이 10분보다 오래되면 앞에 `늦은 알림` 을 붙입니다.
 

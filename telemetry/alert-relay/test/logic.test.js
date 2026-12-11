@@ -105,7 +105,20 @@ test('메시지 형식은 한 줄 한국어다', () => {
     formatSentryAlert({ ...base, level: 'Panic', late: true }),
     '늦은 알림 🚨 Xp 센트리 경보(Panic) 16:42 KST · 잠김 · P · 문 닫힘',
   );
+  assert.equal(
+    formatSentryAlert({ name: 'Xp', at, level: 'Panic', locked: null, gear: null, doors: null, late: false }),
+    '🚨 Xp 센트리 경보(Panic) 16:42 KST',
+  );
+  assert.equal(
+    formatSentryAlert({ name: 'Xp', at, level: 'Aware', late: false }),
+    '👀 Xp 센트리 감지(Aware) 16:42 KST',
+  );
+  assert.equal(
+    formatSentryAlert({ name: 'Xp', at, level: 'Panic', locked: true, late: false }),
+    '🚨 Xp 센트리 경보(Panic) 16:42 KST · 잠김',
+  );
   assert.equal(doorText({ ...CLOSED, DriverFront: true }), '문 열림');
+  assert.equal(doorText(null), null);
 });
 
 test('허용되지 않은 VIN 은 무시한다', () => {
@@ -213,7 +226,17 @@ test('알림 레코드는 JSONL 로 남기고 푸시하지 않는다', () => {
   assert.equal(ignored.logs.length, 0);
 });
 
-test('문 열림·잠금 해제는 문장에 반영된다', () => {
+test('잠금·기어·문을 받은 적이 없으면 문장에 넣지 않는다', () => {
+  let state = emptyState();
+  state = feed(state, 'SentryMode', 'Off', T0).state;
+  const aware = feed(state, 'SentryMode', 'Aware', T0 + 1000);
+  assert.equal(aware.notify, '👀 Xp 센트리 감지(Aware) 16:42 KST');
+  state = feed(aware.state, 'SentryMode', 'Armed', T0 + 2000).state;
+  const panic = feed(state, 'SentryMode', 'Panic', T0 + 3000);
+  assert.equal(panic.notify, '🚨 Xp 센트리 경보(Panic) 16:42 KST');
+});
+
+test('문 열림·잠금 해제는 알고 있을 때만 문장에 붙는다', () => {
   let state = emptyState();
   state = feed(state, 'Locked', false, T0).state;
   state = feed(state, 'Gear', 'ShiftStateD', T0).state;
