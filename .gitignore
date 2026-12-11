@@ -17,3 +17,12 @@ data/*
 !data/.gitkeep
 data/bot-cache.json
 data/siri-log
+
+# 텔레메트리 비밀·생성 인증서. 호스트 ~/tesla-telemetry 에 두고 커밋하지 않습니다.
+telemetry/.env
+*.crt
+*.csr
+*.srl
+**/mosquitto.passwd
+**/notify.token
+**/*.password
