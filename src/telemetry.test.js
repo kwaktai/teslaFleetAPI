@@ -15,7 +15,7 @@ import {
 const MARKER = 'Tm90QVNlY3JldE1hcmtlckJsb2Nr';
 const PEM = `-----BEGIN CERTIFICATE-----\n${MARKER}\n-----END CERTIFICATE-----\n`;
 
-test('등록 본문은 호스트 8443, 고객 알림, 지정 필드만 담는다', () => {
+test('등록 본문은 호스트 8443 과 SentryMode 1초만 담는다', () => {
   const body = buildTelemetryBody({
     vin: '7SAXCBE66TF488989',
     ca: PEM,
@@ -26,8 +26,9 @@ test('등록 본문은 호스트 8443, 고객 알림, 지정 필드만 담는다
   assert.equal(body.config.hostname, 't.kwakhome.com');
   assert.equal(body.config.port, 8443);
   assert.equal(body.config.ca, PEM);
+  assert.deepEqual(body.config.fields, { SentryMode: { interval_seconds: 1 } });
   assert.deepEqual(body.config.fields, TELEMETRY_FIELDS);
-  assert.deepEqual(body.config.alert_types, ['customer']);
+  assert.equal(Object.hasOwn(body.config, 'alert_types'), false);
   assert.equal(body.config.exp, undefined);
 });
 

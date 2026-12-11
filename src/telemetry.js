@@ -7,12 +7,9 @@ import { resolveVehicle } from './vehicles.js';
 import { record } from './usage.js';
 import { getAccessToken } from './tesla.js';
 
-// 차량에 넣을 스트림 필드. 센트리만 1초, 나머지는 상태 문맥용으로 듬성듬성 받습니다.
+// 차량에 넣는 스트림은 센트리뿐. 잠금·기어·문은 요청하지 않습니다.
 export const TELEMETRY_FIELDS = {
   SentryMode: { interval_seconds: 1 },
-  Locked: { interval_seconds: 5 },
-  DoorState: { interval_seconds: 5 },
-  Gear: { interval_seconds: 10 },
 };
 
 export function isDryQuery(value) {
@@ -37,7 +34,6 @@ export function buildTelemetryBody({ vin, ca, hostname, port, exp }) {
     port,
     ca,
     fields: structuredClone(TELEMETRY_FIELDS),
-    alert_types: ['customer'],
   };
   if (exp) fleetConfig.exp = exp;
   return { vins: [vin], config: fleetConfig };

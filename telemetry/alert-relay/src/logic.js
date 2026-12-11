@@ -157,20 +157,21 @@ export function normalizeGear(value) {
 }
 
 export function doorText(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return '문 ?';
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const known = DOOR_KEYS.filter((key) => typeof value[key] === 'boolean');
-  if (!known.length) return '문 ?';
+  if (!known.length) return null;
   return known.some((key) => value[key]) ? '문 열림' : '문 닫힘';
 }
 
 export function lockText(locked) {
   if (locked === true) return '잠김';
   if (locked === false) return '잠금 해제';
-  return '잠금 ?';
+  return null;
 }
 
 export function gearText(gear) {
-  return gear || '?';
+  if (!gear || gear === '?') return null;
+  return gear;
 }
 
 export function formatKst(date) {
@@ -188,7 +189,9 @@ export function formatKst(date) {
 export function formatSentryAlert({ name, level, at, locked, gear, doors, late }) {
   const icon = level === 'Panic' ? '🚨' : '👀';
   const label = level === 'Panic' ? '센트리 경보(Panic)' : '센트리 감지(Aware)';
-  const body = `${icon} ${name} ${label} ${formatKst(at)} · ${lockText(locked)} · ${gearText(gear)} · ${doorText(doors)}`;
+  const extra = [lockText(locked), gearText(gear), doorText(doors)].filter(Boolean);
+  let body = `${icon} ${name} ${label} ${formatKst(at)}`;
+  if (extra.length) body += ` · ${extra.join(' · ')}`;
   return late ? `늦은 알림 ${body}` : body;
 }
 
